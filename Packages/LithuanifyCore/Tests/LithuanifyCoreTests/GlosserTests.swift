@@ -1,49 +1,14 @@
 import LithuanifyCore
 import Testing
 
-/// Answers each job by the script, and logs which session got which job.
-private final class Script {
-    var log: [(session: Int, job: Int)] = []
-    let outcome: (_ session: Int, _ job: Int) -> GlossOutcome
-    private var sessions = 0
-    private var jobs: [GlossCore.Job] = []
+private let wordsPerJob = 20
 
-    init(_ outcome: @escaping (_ session: Int, _ job: Int) -> GlossOutcome = { _, _ in .answered([]) }) {
-        self.outcome = outcome
-    }
-
-    func session() -> FakeSession {
-        sessions += 1
-        return FakeSession(id: sessions, script: self)
-    }
-
-    func answer(_ job: GlossCore.Job, on session: Int) -> GlossOutcome {
-        if !jobs.contains(job) { jobs.append(job) }
-        let n = jobs.firstIndex(of: job)!
-        log.append((session, n))
-        return outcome(session, n)
-    }
-}
-
-private struct FakeSession: GlossSession {
-    let id: Int
-    let script: Script
-
-    func answer(_ job: GlossCore.Job) async -> GlossOutcome {
-        script.answer(job, on: id)
-    }
-}
-
-/// One block per job: each has maxWordsPerJob words, so no two share a job.
+/// One block per job: each has as many words as a job holds, so no two share a job.
 private func blocks(_ count: Int) -> [GlossBlock] {
     (0..<count).map { b in
-        let words = (0..<GlossCore.maxWordsPerJob).map { w in "žodis" + String(repeating: "a", count: b + 1) + String(repeating: "b", count: w + 1) }
+        let words = (0..<wordsPerJob).map { w in "žodis" + String(repeating: "a", count: b + 1) + String(repeating: "b", count: w + 1) }
         return GlossBlock(text: words.joined(separator: " ") + ".", words: words)
     }
-}
-
-private func run(_ blocks: [GlossBlock], _ script: Script) async -> GlossRun {
-    await Glosser.gloss(blocks, first: script.session(), fresh: script.session)
 }
 
 struct GlosserTests {
@@ -58,10 +23,10 @@ struct GlosserTests {
         #expect(result.results[1][0] == "word 1")
     }
 
-    @Test func aSessionIsReplacedAfterItsLastTurn() async {
+    @Test func aSessionIsReplacedAfterFourTurns() async {
         let script = Script()
-        _ = await run(blocks(Glosser.maxTurnsPerSession + 1), script)
-        #expect(script.log.map(\.session) == Array(repeating: 1, count: Glosser.maxTurnsPerSession) + [2])
+        _ = await run(blocks(5), script)
+        #expect(script.log.map(\.session) == [1, 1, 1, 1, 2])
     }
 
     @Test func aFailedJobOnAUsedSessionIsAskedOnceMoreOnAFreshOne() async {
@@ -84,7 +49,7 @@ struct GlosserTests {
         let result = await run(blocks(3), script)
         #expect(script.log.map(\.job) == [0, 1, 2])
         #expect(result.ok == [true, true, true])
-        #expect(result.results[1] == Array(repeating: "", count: GlossCore.maxWordsPerJob))
+        #expect(result.results[1] == Array(repeating: "", count: wordsPerJob))
     }
 
     @Test func aRateLimitStopsTheRunAndMarksEveryBlockNotYetAnswered() async {
@@ -95,7 +60,7 @@ struct GlosserTests {
         #expect(result.rateLimited)
     }
 
-    @Test func noBlocksNeedNoSession() async {
+    @Test func aBlockWithNoWordsIsNotSentToTheModel() async {
         let script = Script()
         let result = await run([GlossBlock(text: "Aš.", words: [])], script)
         #expect(script.log.isEmpty)

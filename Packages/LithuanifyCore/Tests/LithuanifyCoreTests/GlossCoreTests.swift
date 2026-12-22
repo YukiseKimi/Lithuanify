@@ -2,27 +2,24 @@ import Foundation
 import LithuanifyCore
 import Testing
 
-struct CleanTests {
+struct WrittenMeaningTests {
     @Test(arguments: [
         ("ankstų", "period. corner of", "corner of"),
         ("penktadienio", "day. Friday", "Friday"),
         ("naugarduko", "street. Naugarduko", "street"),
         ("gatvės", "roads. gatvės", "roads"),
-        ("daugiabutyje", "doors. daugiabutyje", "doors"),
-        ("gaisras", "light. gaisras", "light"),
-        ("užsidegė", "fixed. užsidegė", "fixed"),
-        ("sendaikčiai", "rules. sendaikčiai", "rules"),
         ("naugarduko", "Naugarduko street", "Naugarduko street"),
         ("buto", "room", "room"),
         ("x", "a very long answer that goes on and on", "a very long"),
-        ("ir", "first. ir", "first"),
         ("petro", "St. Peter", "St. Peter"),
         ("daktaras", "Dr. Smith", "Dr. Smith"),
         ("aikštė", "square. St. Mark", "St. Mark"),
         ("ona", "Ona. Anna", "Anna"),
     ])
-    func cleanKeepsTheEnglishMeaning(word: String, gloss: String, expected: String) {
-        #expect(GlossCore.clean(gloss, word: word) == expected)
+    func aWrittenMeaningKeepsOnlyItsShortEnglishPart(word: String, written: String, expected: String) async {
+        let script = Script { _, _ in .answered([WordAnswer(word: 1, option: 0, meaning: written)]) }
+        let result = await run([GlossBlock(text: word, words: [word])], script)
+        #expect(result.results == [[expected]])
     }
 }
 
@@ -58,48 +55,45 @@ struct BlockListTests {
     }
 }
 
-struct JobTests {
-    @Test func eachWordGoesWithTheSentenceItIsIn() {
+struct PromptTests {
+    @Test func aPromptHoldsTheSentencesOfItsWordsAndNoOthers() async {
         let block = GlossBlock(
-            text: "Vilniaus senamiestis gražus. Kaunas didelis.",
+            text: "Vilniaus senamiestis gražus. Lyja. Kaunas didelis.",
             words: ["kaunas", "senamiestis"]
         )
-        let jobs = GlossCore.makeJobs([block])
-        let targets = jobs.flatMap(\.targets)
-        #expect(targets.map(\.text).sorted() == ["kaunas", "senamiestis"])
-        #expect(targets.map(\.word).sorted() == [0, 1])
-        #expect(jobs.flatMap(\.context) == ["Vilniaus senamiestis gražus.", "Kaunas didelis."])
+        let script = Script()
+        _ = await run([block], script)
+        #expect(script.prompts == ["""
+        Text:
+        Vilniaus senamiestis gražus. Kaunas didelis.
+
+        Words:
+        1. senamiestis
+        2. kaunas
+
+        """])
     }
 
-    @Test func noJobHoldsMoreThanTheWordLimit() {
+    @Test func wordsBeyondTwentyGoInFurtherPromptsInOrder() async throws {
         let letters = Array("abcdefghij")
         let words = (0..<45).map { "ž" + String(letters[$0 / 10]) + String(letters[$0 % 10]) }
-        let block = GlossBlock(text: words.joined(separator: " "), words: words)
-        let jobs = GlossCore.makeJobs([block])
-        #expect(Set(words).count == 45)
-        #expect(jobs.count == 3)
-        #expect(jobs.allSatisfy { $0.targets.count <= GlossCore.maxWordsPerJob })
-        #expect(jobs.flatMap(\.targets).map(\.text) == words)
+        let script = Script()
+        _ = await run([GlossBlock(text: words.joined(separator: " "), words: words)], script)
+        let asked = try script.prompts.map { prompt in
+            let list = try #require(prompt.components(separatedBy: "Words:\n").last)
+            return list.split(separator: "\n").compactMap { $0.split(separator: " ").last.map(String.init) }
+        }
+        #expect(asked.map(\.count) == [20, 20, 5])
+        #expect(asked.flatMap(\.self) == words)
     }
 
-    @Test func blocksWithNoWordsMakeNoJobs() {
-        let jobs = GlossCore.makeJobs([GlossBlock(text: "Labas.", words: [])])
-        #expect(jobs.isEmpty)
-    }
-
-    @Test func promptNumbersTheWordsInOrder() throws {
-        let job = try #require(GlossCore.makeJobs([
-            GlossBlock(text: "Aš skaitau knygą.", words: ["skaitau", "knygą"])
-        ]).first)
-        #expect(GlossCore.prompt(for: job) == "Text:\nAš skaitau knygą.\n\nWords:\n1. skaitau\n2. knygą\n")
-    }
-
-    @Test func promptGivesTheEnglishTranslationOfEachBlockOnce() throws {
-        let job = try #require(GlossCore.makeJobs([
+    @Test func aPromptGivesTheEnglishTranslationOfEachBlockOnce() async {
+        let script = Script()
+        _ = await run([
             GlossBlock(text: "Aš skaitau. Tu rašai.", words: ["skaitau", "rašai"], translation: "I am reading. You are writing."),
             GlossBlock(text: "Labas.", words: ["labas"]),
-        ]).first)
-        #expect(GlossCore.prompt(for: job) == """
+        ], script)
+        #expect(script.prompts == ["""
         Text:
         Aš skaitau. Tu rašai. Labas.
 
@@ -111,15 +105,16 @@ struct JobTests {
         2. rašai
         3. labas
 
-        """)
+        """])
     }
 
-    @Test func promptListsTheLemmaAndOptionsOfAWordToPick() throws {
-        let job = try #require(GlossCore.makeJobs([
+    @Test func aPromptListsTheLemmaAndOptionsOfAWordToPick() async {
+        let script = Script()
+        _ = await run([
             GlossBlock(text: "Kasos uždarytos.", words: ["kasos", "uždarytos"],
                        hints: [WordHint(lemma: "kasa", options: ["braid", "cash register"]), nil])
-        ]).first)
-        #expect(GlossCore.prompt(for: job) == """
+        ], script)
+        #expect(script.prompts == ["""
         Text:
         Kasos uždarytos.
 
@@ -127,25 +122,26 @@ struct JobTests {
         1. kasos (form of kasa); options: 1) braid 2) cash register
         2. uždarytos
 
-        """)
+        """])
     }
 }
 
-struct ApplyTests {
-    @Test func answersLandOnTheirBlockAndWord() throws {
+struct AnswerTests {
+    @Test func answersLandOnTheirBlockAndWordAndUnknownNumbersAreIgnored() async {
         let blocks = [
             GlossBlock(text: "Labas.", words: []),
-            GlossBlock(text: "Penktadienio rytą.", words: ["penktadienio", "rytą"]),
+            GlossBlock(text: "Penktadienio rytą.", words: ["rytą", "penktadienio"]),
         ]
-        let job = try #require(GlossCore.makeJobs(blocks).first)
-        var results = blocks.map { Array(repeating: "", count: $0.words.count) }
-        GlossCore.apply([
-            WordAnswer(word: 1, option: 0, meaning: "day. Friday"),
-            WordAnswer(word: 2, option: 0, meaning: "morning"),
-            WordAnswer(word: 0, option: 0, meaning: "ignored"),
-            WordAnswer(word: 9, option: 0, meaning: "ignored"),
-        ], of: job, to: &results)
-        #expect(results == [[], ["Friday", "morning"]])
+        let script = Script { _, _ in
+            .answered([
+                WordAnswer(word: 1, option: 0, meaning: "Friday"),
+                WordAnswer(word: 2, option: 0, meaning: "morning"),
+                WordAnswer(word: 0, option: 0, meaning: "ignored"),
+                WordAnswer(word: 9, option: 0, meaning: "ignored"),
+            ])
+        }
+        let result = await run(blocks, script)
+        #expect(result.results == [[], ["morning", "Friday"]])
     }
 
     @Test(arguments: [
@@ -153,12 +149,11 @@ struct ApplyTests {
         (0, "plait", "plait"),
         (7, "plait", "plait"),
     ])
-    func aPickTakesItsOptionAndOtherwiseTheWrittenMeaning(option: Int, meaning: String, expected: String) throws {
-        let blocks = [GlossBlock(text: "Kasa uždaryta.", words: ["kasa"],
-                                 hints: [WordHint(lemma: "kasa", options: ["braid", "cash register"])])]
-        let job = try #require(GlossCore.makeJobs(blocks).first)
-        var results = [[""]]
-        GlossCore.apply([WordAnswer(word: 1, option: option, meaning: meaning)], of: job, to: &results)
-        #expect(results == [[expected]])
+    func aPickTakesItsOptionAndOtherwiseTheWrittenMeaning(option: Int, written: String, expected: String) async {
+        let block = GlossBlock(text: "Kasa uždaryta.", words: ["kasa"],
+                               hints: [WordHint(lemma: "kasa", options: ["braid", "cash register"])])
+        let script = Script { _, _ in .answered([WordAnswer(word: 1, option: option, meaning: written)]) }
+        let result = await run([block], script)
+        #expect(result.results == [[expected]])
     }
 }

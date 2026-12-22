@@ -26,7 +26,7 @@ public struct GlossRun: Sendable, Equatable {
 public enum Glosser {
 
     /// A session's context fills with each turn; a fresh one keeps answers short and fast.
-    public static let maxTurnsPerSession = 4
+    static let maxTurnsPerSession = 4
 
     /// Runs the jobs for `blocks` in order: on `first` (usually prewarmed), then
     /// on `fresh()` sessions after maxTurnsPerSession turns or a failure.

@@ -80,23 +80,23 @@ public enum GlossCore {
     Lithuanian word.
     """
 
-    public static let maxWordsPerJob = 20
-    public static let maxContextWords = 60
-    public static let maxGlossWords = 3
+    static let maxWordsPerJob = 20
+    static let maxContextWords = 60
+    static let maxGlossWords = 3
 
-    public struct Target: Sendable, Equatable {
-        public let block: Int
-        public let word: Int
-        public let text: String
-        public var hint: WordHint? = nil
+    struct Target: Sendable, Equatable {
+        let block: Int
+        let word: Int
+        let text: String
+        var hint: WordHint? = nil
     }
 
     public struct Job: Sendable, Equatable {
-        public var context: [String] = []
-        public var contextWords = 0
-        public var targets: [Target] = []
+        var context: [String] = []
+        var contextWords = 0
+        var targets: [Target] = []
         /// The English translation of each block this job takes a sentence from, once each.
-        public var translations: [String] = []
+        var translations: [String] = []
         var translatedBlocks: [Int] = []
     }
 
@@ -118,7 +118,7 @@ public enum GlossCore {
         return prompt
     }
 
-    public static func apply(_ answers: [WordAnswer], of job: Job, to results: inout [[String]]) {
+    static func apply(_ answers: [WordAnswer], of job: Job, to results: inout [[String]]) {
         for answer in answers {
             let index = answer.word - 1
             guard job.targets.indices.contains(index) else { continue }
@@ -132,7 +132,7 @@ public enum GlossCore {
         }
     }
 
-    public static func clean(_ gloss: String, word: String) -> String {
+    private static func clean(_ gloss: String, word: String) -> String {
         let source = fold(word)
         let parts = joinAbbreviations(gloss.components(separatedBy: ". "))
             .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)) }
@@ -170,7 +170,7 @@ public enum GlossCore {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
     }
 
-    public static func makeJobs(_ blocks: [GlossBlock]) -> [Job] {
+    static func makeJobs(_ blocks: [GlossBlock]) -> [Job] {
         var jobs: [Job] = []
         var current = Job()
 
@@ -224,7 +224,7 @@ public enum GlossCore {
         return jobs
     }
 
-    public static func splitIntoSentences(_ text: String, maxWords: Int = 40) -> [String] {
+    private static func splitIntoSentences(_ text: String, maxWords: Int = 40) -> [String] {
         var sentences: [String] = []
         var current = ""
         for ch in text {

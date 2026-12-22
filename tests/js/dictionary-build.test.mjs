@@ -1,97 +1,100 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { addTranslated, expandHunspell, parseAffixes, readFrequency, readWiktionary, shortGloss, translationsOf, writeDictionary } from '../../scripts/build-dictionary.mjs'
+import { buildDictionary } from '../../scripts/build-dictionary.mjs'
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
 
-test('a gloss keeps its first short meaning', () => {
-  assert.equal(shortGloss('book (written work)'), 'book')
-  assert.equal(shortGloss('to read; to count'), 'read')
-  assert.equal(shortGloss('fire, blaze'), 'fire')
-  assert.equal(shortGloss('a very long meaning of many words'), 'a very long')
+// The dumps write JSON with a space after each colon and comma.
+const dumpLine = (entry) => JSON.stringify(entry, null, 1).replace(/\n\s*/g, ' ')
+const lithuanian = (word, glosses, forms = []) => dumpLine({
+  word, lang_code: 'lt', pos: 'noun', senses: glosses.map((gloss) => ({ glosses: [gloss] })), forms: forms.map((form) => ({ form }))
+})
+const english = (word, translations, more = {}) => dumpLine({
+  word, lang_code: 'en', pos: 'noun', translations: translations.map((t) => ({ lang_code: 'lt', word: t })), ...more
 })
 
-test('Wiktionary gives lemmas and 2-3 word phrases with up to 3 meanings and their forms, and skips names and other languages', () => {
-  const lemmas = readWiktionary(fixture('wiktionary.jsonl').split('\n'))
-  assert.deepEqual([...lemmas.keys()], ['knyga', 'skaityti', 'gaisras', 'vis dėlto'])
-  assert.deepEqual(lemmas.get('knyga').meanings, ['book', 'volume', 'ledger'])
-  assert.deepEqual(lemmas.get('vis dėlto').meanings, ['nevertheless'])
-  assert.deepEqual([...lemmas.get('knyga').forms].sort(), ['knygoje', 'knygos', 'knygą'])
-  assert.deepEqual([...lemmas.get('skaityti').forms], ['skaitau'])
-  assert.deepEqual(lemmas.get('gaisras').meanings, ['fire', 'conflagration', 'burning'])
-  assert.ok(lemmas.get('gaisras').forms.has('gaisrą'))
-})
+// Builds the dictionary from small sources; returns its text and, by lemma, its columns.
+async function build(sources) {
+  const built = await buildDictionary({ wiktionary: [], english: [], dic: '', aff: fixture('lt.aff'), frequency: '', ...sources })
+  const rows = built.tsv.split('\n').filter(Boolean).map((line) => line.split('\t'))
+  return {
+    ...built,
+    of: (lemma) => {
+      const row = rows.find((columns) => columns[1] === lemma)
+      return row && { meanings: row[0].split('|'), forms: row[2].split(' ').filter(Boolean), rank: row[4] }
+    }
+  }
+}
 
-test('Hunspell suffix rules make each form, respect conditions, and add no prefixed forms', () => {
-  const negatable = new Set()
-  const forms = expandHunspell(fixture('lt.dic'), parseAffixes(fixture('lt.aff')), negatable)
-  assert.deepEqual([...negatable], ['knyga'])
-  assert.deepEqual([...forms.get('knyga')].sort(), [
-    'knyga', 'knygoje', 'knygomis', 'knygos'
-  ])
-  assert.deepEqual([...forms.get('gaisras')].sort(), ['gaisras', 'gaisro', 'gaisrui'])
-  assert.deepEqual([...forms.get('lagas')].sort(), ['lagas', 'lago'])
-})
-
-test('the dictionary file has one line per lemma: gloss, lemma, every other form, and ne when it takes ne-', () => {
-  const lemmas = readWiktionary(fixture('wiktionary.jsonl').split('\n'))
-  const negatable = new Set()
-  const forms = expandHunspell(fixture('lt.dic'), parseAffixes(fixture('lt.aff')), negatable)
-  assert.equal(writeDictionary(lemmas, forms, negatable), [
+test('the dictionary has one line per lemma or short phrase: up to 3 meanings, lemma, other forms, and ne when it takes ne-', async () => {
+  const { tsv, lemmas } = await build({ wiktionary: fixture('wiktionary.jsonl').split('\n'), dic: fixture('lt.dic') })
+  assert.equal(tsv, [
     'fire|conflagration|burning\tgaisras\tgaisro gaisrui gaisrą',
     'book|volume|ledger\tknyga\tknygoje knygomis knygos knygą\tne',
     'read\tskaityti\tskaitau',
     'nevertheless\tvis dėlto\t',
     ''
   ].join('\n'))
+  assert.equal(lemmas, 4)
 })
 
-test('a lemma takes the best frequency rank of any of its forms', () => {
-  const lemmas = readWiktionary(fixture('wiktionary.jsonl').split('\n'))
-  const forms = expandHunspell(fixture('lt.dic'), parseAffixes(fixture('lt.aff')))
-  const ranks = readFrequency('ir 900\nknygą 500\ngaisras 10\nknyga 3\n')
-  assert.deepEqual([...ranks], [['ir', 1], ['knygą', 2], ['gaisras', 3], ['knyga', 4]])
-  const lines = writeDictionary(lemmas, forms, new Set(), ranks).split('\n')
-  assert.equal(lines[0], 'fire|conflagration|burning\tgaisras\tgaisro gaisrui gaisrą\t\t3')
-  assert.equal(lines[1], 'book|volume|ledger\tknyga\tknygoje knygomis knygos knygą\t\t2')
-  assert.equal(lines[2], 'read\tskaityti\tskaitau')
-})
-
-test('a form with a stressed i keeps its word: the dot Wiktionary puts over a stressed i goes, the dot of ė stays', () => {
-  const lemmas = readWiktionary([JSON.stringify({
-    word: 'gimti', lang_code: 'lt', pos: 'verb', senses: [{ glosses: ['to be born'] }],
-    forms: [{ form: 'gi̇̀msta', tags: ['present', 'third-person'] }, { form: 'gi̇̀mė', tags: ['past', 'third-person'] }]
-  })])
-  assert.deepEqual([...lemmas.get('gimti').forms].sort(), ['gimsta', 'gimė'])
-})
-
-test('an English entry gives its Lithuanian translations, with the English headword as the meaning', () => {
-  const entry = {
-    word: 'heritage', lang_code: 'en', pos: 'noun',
-    translations: [
-      { lang_code: 'lt', word: 'pa\u0303veldas', sense: 'property' },
-      { lang_code: 'lv', word: 'mantojums' },
-      { lang_code: 'lt', word: 'kultūros paveldas' }
-    ],
-    senses: [{ glosses: ['x'], translations: [{ lang_code: 'lt', word: 'palikimas' }] }]
+test('a meaning is the first short part of its gloss', async () => {
+  const glosses = {
+    'book (written work)': 'book',
+    'to read; to count': 'read',
+    'fire, blaze': 'fire',
+    'a very long meaning of many words': 'a very long'
   }
-  assert.deepEqual(translationsOf(entry), [['paveldas', 'heritage'], ['palikimas', 'heritage']])
-  assert.deepEqual(translationsOf({ ...entry, lang_code: 'fr' }), [])
-  assert.deepEqual(translationsOf({ ...entry, pos: 'name' }), [])
-  assert.deepEqual(translationsOf({ ...entry, word: 'a very long English headword' }), [])
+  for (const [gloss, meaning] of Object.entries(glosses)) {
+    const built = await build({ wiktionary: [lithuanian('žodis', [gloss])] })
+    assert.deepEqual(built.of('žodis').meanings, [meaning])
+  }
 })
 
-test('a translation adds a lemma only where Lithuanian Wiktionary has none and Hunspell knows the word', () => {
-  const lemmas = new Map([['knyga', { meanings: ['book'], forms: new Set() }]])
-  const heads = new Set(['knyga', 'paveldas', 'palikimas'])
-  const added = addTranslated(lemmas, [
-    ['knyga', 'volume'], ['paveldas', 'legacy'], ['paveldas', 'heritage'], ['paveldas', 'heritage'],
-    ['nemokama', 'free'], ['palikimas', 'legacy']
-  ], heads)
-  assert.equal(added, 2)
-  assert.deepEqual(lemmas.get('knyga').meanings, ['book'])
-  assert.deepEqual(lemmas.get('paveldas').meanings, ['heritage', 'legacy'])
-  assert.deepEqual(lemmas.get('palikimas').meanings, ['legacy'])
-  assert.equal(lemmas.has('nemokama'), false)
+test('a Hunspell suffix rule makes a form only where its condition matches', async () => {
+  const built = await build({ wiktionary: [lithuanian('gaisras', ['fire']), lithuanian('lagas', ['lag'])], dic: fixture('lt.dic') })
+  assert.deepEqual(built.of('gaisras').forms, ['gaisro', 'gaisrui'])
+  assert.deepEqual(built.of('lagas').forms, ['lago'])
+})
+
+test('a lemma takes the best frequency rank of any of its forms, and none when no form is listed', async () => {
+  const built = await build({
+    wiktionary: [lithuanian('knyga', ['book'], ['knygą']), lithuanian('gaisras', ['fire']), lithuanian('skaityti', ['to read'])],
+    frequency: 'ir 900\nknygą 500\ngaisras 10\nknyga 3\n'
+  })
+  assert.deepEqual(['knyga', 'gaisras', 'skaityti'].map((lemma) => built.of(lemma).rank), ['2', '3', undefined])
+})
+
+test('a form with a stressed i keeps its word: the dot Wiktionary puts over a stressed i goes, the dot of ė stays', async () => {
+  const built = await build({ wiktionary: [lithuanian('gimti', ['to be born'], ['gi̇̀msta', 'gi̇̀mė'])] })
+  assert.deepEqual(built.of('gimti').forms, ['gimsta', 'gimė'])
+})
+
+test('an English entry gives its one-word Lithuanian translations, from the entry and its senses, unless it is a name or a long headword', async () => {
+  const built = await build({
+    dic: 'paveldas\npalikimas\nmantojums\nlondonas\nilgas\nles\n',
+    english: [
+      english('heritage', ['pa\u0303veldas', 'kultūros paveldas'], {
+        senses: [{ glosses: ['x'], translations: [{ lang_code: 'lt', word: 'palikimas' }, { lang_code: 'lv', word: 'mantojums' }] }]
+      }),
+      english('London', ['londonas'], { pos: 'name' }),
+      english('a very long English headword', ['ilgas']),
+      english('le', ['les'], { lang_code: 'fr' })
+    ]
+  })
+  assert.equal(built.tsv, 'heritage\tpalikimas\t\nheritage\tpaveldas\t\n')
+})
+
+test('a translation adds a lemma only where Lithuanian Wiktionary has none and Hunspell knows the word, commonest meaning first', async () => {
+  const built = await build({
+    wiktionary: [lithuanian('knyga', ['book'])],
+    dic: 'knyga\npaveldas\npalikimas\n',
+    english: [
+      english('volume', ['knyga']), english('legacy', ['paveldas', 'palikimas']),
+      english('heritage', ['paveldas']), english('heritage', ['paveldas']), english('free', ['nemokama'])
+    ]
+  })
+  assert.equal(built.translated, 2)
+  assert.equal(built.tsv, 'book\tknyga\t\nlegacy\tpalikimas\t\nheritage|legacy\tpaveldas\t\n')
 })
