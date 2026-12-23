@@ -80,7 +80,7 @@
         "description": "Popup: switch for the opt-in Google Translate context."
     },
     "popup_google_note": {
-        "message": "Sends each paragraph the on-device AI glosses to Google, so the AI can pick better meanings. Needs the on-device AI and your own Cloud Translation API key.",
+        "message": "Sends each sentence on screen to Google, and corrects the dictionary's meanings from its translation. Needs the on-device AI and your own Cloud Translation API key.",
         "description": "Popup: what turning on Google Translate does, and what it needs."
     },
     "popup_google_offline_title": {

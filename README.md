@@ -48,13 +48,19 @@ Nothing is sent to the network unless you turn on Google Translate (below).
 Model results are cached per text block in IndexedDB, so revisited pages
 don't touch the model again. Pages that don't look Lithuanian are left alone.
 
-### Optional: Google Translate as context
+### Optional: meanings from Google Translate
 
 Apple's on-device model is much stronger in English than in Lithuanian. With
-Google Translate turned on, each paragraph that goes to the on-device model is
-first translated into English by Google, and the model reads that English
-sentence to pick a better meaning for each word. Glosses stay word by word;
-Google's translation is only context.
+Google Translate turned on, Google translates each sentence on screen, and that
+English sentence decides the meanings, word by word:
+
+1. The dictionary's meaning shows at once, as always.
+2. A dictionary meaning that is in Google's sentence is settled, written as it
+   is there (*name* → *names*). A word the dictionary lacks is translated on its
+   own, so it shows something straight away.
+3. The on-device model finds the words that are still open in Google's sentence,
+   also when the dictionary has only one meaning (*negalėjo*: *be ill* → *could
+   not*). An answer that is not in the sentence is dropped.
 
 **You need your own Google Cloud API key.** Lithuanify ships no key and no
 server, so the feature is off until you add one.
@@ -62,8 +68,8 @@ server, so the feature is off until you add one.
 - **Needs:** the on-device AI switched on and available (Apple Intelligence).
   Without it the Google Translate switch is greyed out, because there is no
   model to read the English.
-- **Privacy:** off by default. When on, **the text of each paragraph sent to the
-  on-device model goes to Google**. Dictionary glosses, saved words and
+- **Privacy:** off by default. When on, **the text of each sentence on screen goes
+  to Google**, and each word in it that the dictionary lacks. Dictionary glosses, saved words and
   everything else stay on the device. Read
   [Google's data use for Cloud Translation](https://cloud.google.com/translate/data-usage)
   before you turn it on.
@@ -122,7 +128,7 @@ remove the key.
     this is the mode to use.
 - Context-aware meanings via the on-device language model, optionally helped
   by a Google Translate sentence translation (opt-in, with your own API key;
-  see [Optional: Google Translate as context](#optional-google-translate-as-context)).
+  see [Optional: meanings from Google Translate](#optional-meanings-from-google-translate)).
 - **Word cards:** tap a gloss for its lemma, every meaning, where the meaning
   came from and a Wiktionary link. **Save** a word, or mark it **known** to
   hide its glosses everywhere. The **Saved words** page (from the popup)
@@ -200,7 +206,7 @@ The script downloads its sources into `build/dictionary` (about 620 MB, mostly t
 - Xcode 26 or later. The app and the extension need **iOS 26** or **macOS 26**.
 - For the on-device AI path: a device with **Apple Intelligence** enabled.
   Without it, Lithuanify uses the offline dictionary only.
-- For the optional Google Translate context: the on-device AI above, plus your
+- For the optional Google Translate meanings: the on-device AI above, plus your
   own Google Cloud **Cloud Translation API key** with billing enabled (see
   [Set up a key](#set-up-a-key)).
 

@@ -80,16 +80,16 @@ test('the model being off is reported to the page', async () => {
   assert.deepEqual(result, { available: false, results: [] })
 })
 
-test('with site storage blocked, the oldest answer is dropped at 5000 and the newest is kept', async () => {
+test('with site storage blocked, the oldest answer is dropped at 20000 and the newest is kept', async () => {
   const blocked = { open() { throw new Error('blocked') } }
   const bg = load({ native: reply, idb: blocked })
-  const blocks = Array.from({ length: 5001 }, (_, i) => ({ text: `Sakinys ${i}.`, words: ['sakinys'] }))
+  const blocks = Array.from({ length: 20001 }, (_, i) => ({ text: `Sakinys ${i}.`, words: ['sakinys'] }))
 
   await bg.gloss(blocks)
 
   // Answers that wait to be saved are never seen from outside, so their bound is read directly.
-  assert.equal(bg.state('dirty.size'), 5000)
-  await bg.gloss([blocks[1], blocks[5000]])
+  assert.equal(bg.state('dirty.size'), 20000)
+  await bg.gloss([blocks[1], blocks[20000]])
   assert.equal(bg.nativeCalls.length, 1)
   await bg.gloss([blocks[0]])
   assert.deepEqual(bg.nativeCalls[1].blocks, [blocks[0]])
@@ -314,9 +314,13 @@ test('after a rate limit the model is not asked for a minute, and the page is to
 })
 
 const translate = (body) => ({ status: 200, json: { data: { translations: body.q.map((text) => ({ translatedText: 'EN: ' + text })) } } })
+// Google with a fixed translation for each text; other texts come back as they are.
+const english = (table) => (body) => ({ status: 200, json: { data: { translations: body.q.map((text) => ({ translatedText: table[text] ?? text })) } } })
+// The model with a fixed answer for each word.
+const answers = (table) => (message) => ({ available: true, results: message.blocks.map((b) => b.words.map((w) => table[w] ?? '')) })
 const googleOn = { google: true, googleKey: 'test-key' }
 
-test('with Google Translate on, each block goes to the model with its English translation', async () => {
+test('with Google Translate on, each sentence goes to the model with its English translation', async () => {
   const bg = load({
     settings: googleOn, google: translate,
     native: (message) => ({ available: true, results: message.blocks.map((b) => b.words.map(() => 'm')) })
@@ -324,7 +328,7 @@ test('with Google Translate on, each block goes to the model with its English tr
   await bg.gloss([{ text: 'Aš skaitau.', words: ['skaitau'] }, { text: 'Tu rašai.', words: ['rašai'] }])
   assert.deepEqual(bg.googleCalls, [{
     url: 'https://translation.googleapis.com/language/translate/v2', key: 'test-key',
-    body: { q: ['Aš skaitau.', 'Tu rašai.'], source: 'lt', target: 'en', format: 'text' }
+    body: { q: ['Aš skaitau.', 'Tu rašai.', 'skaitau', 'rašai'], source: 'lt', target: 'en', format: 'text' }
   }])
   assert.deepEqual(bg.nativeCalls[0].blocks.map((b) => b.translation), ['EN: Aš skaitau.', 'EN: Tu rašai.'])
 })
@@ -339,11 +343,159 @@ for (const [name, settings] of [['off', { google: false, googleKey: 'test-key' }
 }
 
 test('a block whose words all come from the cache is not sent to Google again', async () => {
-  const bg = load({ settings: googleOn, google: translate, native: reply })
+  const google = english({ 'Aš skaitau.': 'I read.', 'Tu rašai.': 'You write.' })
+  const bg = load({ settings: googleOn, google, native: answers({ skaitau: 'read', rašai: 'write' }) })
   await bg.gloss([{ text: 'Aš skaitau.', words: ['skaitau'] }])
   const again = await bg.gloss([{ text: 'Aš skaitau.', words: ['skaitau'] }, { text: 'Tu rašai.', words: ['rašai'] }])
-  assert.deepEqual(again.results, [{ skaitau: 'G:skaitau' }, { rašai: 'G:rašai' }])
-  assert.deepEqual(bg.googleCalls.map((call) => call.body.q), [['Aš skaitau.'], ['Tu rašai.']])
+  assert.deepEqual(again.results, [{ skaitau: 'read' }, { rašai: 'write' }])
+  assert.deepEqual(bg.googleCalls.map((call) => call.body.q), [['Aš skaitau.', 'skaitau'], ['Tu rašai.', 'rašai']])
+})
+
+const only = (...options) => ({ lemma: null, options, keep: true })
+
+test('a dictionary meaning that is in the English sentence is settled as written there, without the model', async () => {
+  const text = 'Upių pavadinimai žinomi.'
+  const bg = load({ settings: googleOn, native: reply, google: english({ [text]: 'The names of rivers are known.' }) })
+  const { results } = await bg.translate([{
+    text, words: ['upių', 'pavadinimai', 'žinomi'],
+    hints: [only('river'), only('name'), { lemma: 'žinomas', options: ['prominent', 'known'] }]
+  }])
+  assert.deepEqual(results, [{
+    upių: { gloss: 'rivers', done: true }, pavadinimai: { gloss: 'names', done: true }, žinomi: { gloss: 'known', done: true }
+  }])
+  assert.equal(bg.nativeCalls.length, 0)
+})
+
+test('the exact meaning in the English sentence wins over another form of it', async () => {
+  const text = 'Upių vardai ir vardas.'
+  const bg = load({ settings: googleOn, google: english({ [text]: 'The names of rivers and the name.' }) })
+  const { results } = await bg.translate([{ text, words: ['vardas'], hints: [only('name')] }])
+  assert.deepEqual(results, [{ vardas: { gloss: 'name', done: true } }])
+})
+
+test('a sole dictionary meaning that the English sentence contradicts is corrected by the model', async () => {
+  const text = 'Baltų gentys negalėjo.'
+  const bg = load({
+    settings: googleOn, google: english({ [text]: 'The Baltic tribes could not.' }),
+    native: answers({ baltų: 'Baltic tribes', negalėjo: 'could not' })
+  })
+  const { results } = await bg.translate([{ text, words: ['baltų', 'gentys', 'negalėjo'], hints: [only('white'), only('tribe'), only('be ill')] }])
+  assert.deepEqual(results, [{ baltų: { gloss: '', done: false }, gentys: { gloss: 'tribes', done: true }, negalėjo: { gloss: '', done: false } }])
+  // "tribes" is already the meaning of gentys, so it is not part of baltų's.
+  const left = { text, words: ['baltų', 'negalėjo'], hints: [only('white'), only('be ill')] }
+  assert.deepEqual((await bg.gloss([left])).results, [{ baltų: 'Baltic', negalėjo: 'could not' }])
+})
+
+test('a word the dictionary lacks shows its own translation at once, and keeps it when the model finds nothing', async () => {
+  const text = 'Jie atsikėlė čia.'
+  const bg = load({ settings: googleOn, google: english({ [text]: 'They moved here.', atsikėlė: 'got up' }), native: answers({ atsikėlė: '-' }) })
+  const block = { text, words: ['atsikėlė'] }
+  assert.deepEqual((await bg.translate([block])).results, [{ atsikėlė: { gloss: 'got up', done: false } }])
+  assert.deepEqual((await bg.gloss([block])).results, [{ atsikėlė: 'got up' }])
+})
+
+test('an answer of the model that is not in the English sentence does not replace the dictionary', async () => {
+  const text = 'Ši prielaida.'
+  const bg = load({ settings: googleOn, google: english({ [text]: 'This assumption.' }), native: answers({ prielaida: 'feature' }) })
+  assert.deepEqual((await bg.gloss([{ text, words: ['prielaida'], hints: [only('premise')] }])).results, [{ prielaida: '' }])
+})
+
+test('answers from before Google Translate was on are not reused, and a revisit with it on asks nobody', async () => {
+  const text = 'Siejamas su upe.'
+  const words = ['siejamas']
+  const before = load({ native: reply })
+  await before.gloss([{ text, words }])
+  await before.close()
+  const google = english({ [text]: 'Associated with a river.', siejamas: 'linked' })
+  const on = load({ settings: googleOn, google, native: answers({ siejamas: 'associated' }) })
+  assert.deepEqual((await on.gloss([{ text, words }])).results, [{ siejamas: 'associated' }])
+  await on.close()
+  const later = load({ settings: googleOn, google })
+  assert.deepEqual((await later.translate([{ text, words }])).results, [{ siejamas: { gloss: 'associated', done: true } }])
+  assert.equal(later.googleCalls.length, 0)
+})
+
+test('a full stop after an abbreviation does not cut the sentence that goes to Google', async () => {
+  const text = 'Apie 97 m. Tacitas aprašė aisčius. Jie gyveno čia.'
+  const bg = load({ settings: googleOn, google: translate })
+  await bg.translate([{ text, words: ['aprašė', 'gyveno'], hints: [only('describe'), only('live')] }])
+  assert.deepEqual(bg.googleCalls[0].body.q, ['Apie 97 m. Tacitas aprašė aisčius.', 'Jie gyveno čia.'])
+})
+
+test('m. is a year when the English sentence has no metres', async () => {
+  const google = english({ 'Apie 97 m. rašė.': 'He wrote around 97 AD.', 'Ilgis 97 m.': 'The length is 97 m.' })
+  const bg = load({ settings: googleOn, google })
+  const hints = [{ lemma: 'metras', options: ['metre', 'ruler'] }]
+  const { results } = await bg.translate([{ text: 'Apie 97 m. rašė.', words: ['m'], hints }, { text: 'Ilgis 97 m.', words: ['m'], hints }])
+  assert.deepEqual(results.map((r) => r.m.gloss), ['year', ''])
+})
+
+test('one sentence in several blocks goes to the model once, with the words of all of them', async () => {
+  const text = 'Vardas siejamas su upe.'
+  const google = english({ [text]: 'The name is associated with a river.', vardas: 'x', siejamas: 'y' })
+  const bg = load({ settings: googleOn, google, native: answers({ vardas: 'name', siejamas: 'associated' }) })
+  const { results } = await bg.gloss([{ text, words: ['vardas'] }, { text, words: ['siejamas'] }])
+  assert.deepEqual(results, [{ vardas: 'name' }, { siejamas: 'associated' }])
+  assert.deepEqual(bg.nativeCalls[0].blocks, [{ text, words: ['vardas', 'siejamas'], translation: 'The name is associated with a river.' }])
+})
+
+test('a meaning that the English sentence has in two forms goes to the model', async () => {
+  const text = 'Anksčiau buvau studentas, o dabar esu mokytojas.'
+  const bg = load({ settings: googleOn, google: english({ [text]: 'I was a student before, and now I am a teacher.' }) })
+  const { results } = await bg.translate([{ text, words: ['esu'], hints: [only('be')] }])
+  assert.deepEqual(results, [{ esu: { gloss: '', done: false } }])
+})
+
+test('a negated "be" keeps its verb', async () => {
+  const text = 'Jis nebuvo ten.'
+  const bg = load({ settings: googleOn, google: english({ [text]: 'He was not there.' }), native: answers({ nebuvo: 'was not' }) })
+  assert.deepEqual((await bg.gloss([{ text, words: ['nebuvo'], hints: [only('not be')] }])).results, [{ nebuvo: 'was not' }])
+})
+
+test('m. stays metre when the English writes the number and the unit as one', async () => {
+  const text = 'Ilgis 5 m. Jis aukštas.'
+  const bg = load({ settings: googleOn, google: english({ [text]: 'The length is 5m high.', 'Ilgis 5 m.': 'The length is 5m.' }) })
+  const { results } = await bg.translate([{ text, words: ['m'], hints: [{ lemma: 'metras', options: ['metre', 'ruler'] }] }])
+  assert.equal(results[0].m.gloss, '')
+})
+
+test('a sole "there is" that the English sentence does not have goes to the model', async () => {
+  const text = 'Jis yra mokytojas.'
+  const bg = load({ settings: googleOn, google: english({ [text]: 'He is a teacher.' }) })
+  assert.deepEqual((await bg.translate([{ text, words: ['yra'], hints: [only('there is')] }])).results, [{ yra: { gloss: '', done: false } }])
+})
+
+test('yra is "is" and nėra is "is not", each with "there is" as its second meaning', async () => {
+  const bg = load({ dictionary: 'is|there is\tyra\t\tne\n' })
+  const found = await bg.lookup(['yra', 'nėra'])
+  assert.deepEqual([found.yra.m, found.nėra.m], [['is', 'there is'], ['is not', 'there is no']])
+})
+
+test('a background page that Safari restarts between the two steps asks Google nothing again and gives the same answer', async () => {
+  const text = 'Baltų gentys.'
+  const google = english({ [text]: 'The Baltic tribes.' })
+  const first = load({ settings: googleOn, google })
+  await first.translate([{ text, words: ['baltų', 'gentys'], hints: [only('white'), only('tribe')] }])
+  await first.close()
+  const second = load({ settings: googleOn, google, native: answers({ baltų: 'Baltic tribes' }) })
+  assert.deepEqual((await second.gloss([{ text, words: ['baltų'], hints: [only('white')] }])).results, [{ baltų: 'Baltic' }])
+  assert.equal(second.googleCalls.length, 0)
+})
+
+test('more texts than Google takes in one request go in several', async () => {
+  const bg = load({ settings: googleOn, google: translate })
+  const letter = (n) => String.fromCharCode(97 + n)
+  const words = Array.from({ length: 150 }, (_, i) => 'ž' + letter(i % 26) + letter(Math.floor(i / 26)))
+  await bg.translate([{ text: words.join(' '), words }])
+  assert.deepEqual(bg.googleCalls.map((call) => call.body.q.length), [100, 51])
+})
+
+test('a sole dictionary meaning is not sent to the model when Google gives no translation', async () => {
+  const bg = load({ settings: googleOn, native: reply })
+  const block = { text: 'Baltų gentys.', words: ['baltų', 'gentys'], hints: [only('white'), null] }
+  assert.deepEqual(await bg.translate([block]), { on: false })
+  await bg.gloss([block])
+  assert.deepEqual(bg.nativeCalls.map((call) => call.blocks[0].words), [['gentys']])
 })
 
 const googleFailures = [

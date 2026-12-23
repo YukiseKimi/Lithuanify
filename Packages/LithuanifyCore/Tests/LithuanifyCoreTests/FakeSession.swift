@@ -5,6 +5,8 @@ final class Script {
     var log: [(session: Int, job: Int)] = []
     /// The prompt of each job, in the order the jobs first came.
     var prompts: [String] { jobs.map(GlossCore.prompt(for:)) }
+    /// The answers that the first job reads from the model's matches.
+    func answers(from matches: [WordMatch]) -> [WordAnswer] { jobs.first?.answers(from: matches) ?? [] }
     private let outcome: (_ session: Int, _ job: Int) -> GlossOutcome
     private var sessions = 0
     private var jobs: [GlossCore.Job] = []

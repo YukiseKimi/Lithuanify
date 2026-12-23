@@ -1,10 +1,11 @@
 // Lithuanify background script.
 // Bridges the content script to the on-device model (Apple's FoundationModels)
-// in the native app extension. Everything runs locally: there is no cloud path.
+// in the native app extension. Everything runs locally unless the reader turns
+// on Google Translate (see below).
 //
-// The content script renders dictionary glosses itself, then sends only the
-// words the dictionary didn't know here, batched by viewport. Results are
-// cached per text block in IndexedDB so revisits never touch the model.
+// The content script renders dictionary glosses itself, then sends the words
+// that context can improve here, batched by viewport. Results are cached per
+// word and sentence in IndexedDB so revisits never touch the model.
 
 const NATIVE_APP_ID = "application.id"; // Safari routes this to the native handler.
 
@@ -30,9 +31,9 @@ async function checkModel() {
 // --- Gloss cache (IndexedDB) ------------------------------------------------
 
 const DB_NAME = "lithuanify";
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 const STORE = "glosses";
-const CACHE_MAX = 5000;
+const CACHE_MAX = 20000;
 
 const memCache = new Map();
 const dirty = new Map();
@@ -174,24 +175,50 @@ browser.storage.local.remove(["glossCache", "translationCache"]).catch(() => {})
 
 // --- Gloss requests ---------------------------------------------------------
 
-// blocks: [{ text, words: [lowercased unknown words], hints? }]
+// blocks: [{ text, words: [lowercased words], hints?: [{ lemma, options, keep? } | null] }]
+// `keep` marks a word with one dictionary meaning: only a translation of the
+// sentence can correct it, so without one it is not sent to the model.
 // Answers are cached per word and the sentence it is in.
-const SENTENCE_RE = /[^.!?;\n]+[.!?;\n]*/g;
 const keyOf = (sentence, word) => sentence + "\u0001" + word;
+
+// Abbreviations whose full stop does not end a sentence (1990 m. kovo 11 d.).
+// A single letter never does. content.js has the same rule; keep them in step.
+const ABBREVIATIONS = new Set(["pr", "tūkst", "mln", "mlrd", "žr", "pvz", "kt", "pan", "vad", "nr", "šv", "dr", "prof", "doc", "gen", "kun", "vysk", "pav", "psl", "angl", "lot", "vok", "rus", "lenk", "pranc", "liet", "red", "sud", "val", "min", "proc", "vnt", "apsk", "sav", "raj", "mst", "gyv"]);
+const SENTENCE_END_RE = /[!?;\n]+|\.+(?=(?:\[\d+\])*(?:\s+["„“(]?[\p{Lu}\d]|\s*$))/gu;
+
+function splitSentences(text) {
+    const sentences = [];
+    let start = 0;
+    for (const end of text.matchAll(SENTENCE_END_RE)) {
+        const before = /(\p{L}+)$/u.exec(text.slice(start, end.index));
+        const at = end.index + end[0].length;
+        const abbreviation = before && (before[1].length === 1 || ABBREVIATIONS.has(before[1].toLowerCase()));
+        if (end[0] === "." && abbreviation && at < text.trimEnd().length) continue;
+        sentences.push(text.slice(start, at));
+        start = at;
+    }
+    if (text.slice(start).trim()) sentences.push(text.slice(start));
+    return sentences.length ? sentences : [text];
+}
 
 function sentenceOf(text, word) {
     const lower = word.toLowerCase();
-    const sentences = text.match(SENTENCE_RE) || [text];
+    const first = lower.split(" ")[0];
+    const sentences = splitSentences(text);
     const found = sentences.find((sentence) =>
-        (sentence.toLowerCase().match(/\p{L}+/gu) || []).includes(lower));
+        (sentence.toLowerCase().match(/\p{L}+/gu) || []).includes(first));
     return (found || text).trim();
 }
 
 // --- Google Translate (opt-in) -----------------------------------------------
 // Off by default. When the reader turns it on and gives an API key in the
-// popup, each block that goes to the model is translated into English first,
-// and the model reads the translation as context. The text of those blocks
-// goes to Google; nothing else does. Any error leaves the blocks as they were.
+// popup, Google's English sentence decides the meanings:
+//   1. "translate": a dictionary meaning that is in the English sentence is
+//      settled at once. A word the dictionary lacks is translated on its own, so
+//      it always shows something.
+//   2. "gloss": the model finds the words still open in the English sentence.
+// Only the sentences on screen, and the words in them that the dictionary
+// lacks, go to Google. After any error the page goes on with the model alone.
 
 const GOOGLE_URL = "https://translation.googleapis.com/language/translate/v2";
 
@@ -227,12 +254,200 @@ async function translateAll(texts, key) {
     }
 }
 
-async function withTranslations(requests) {
+// Google takes at most 128 texts in a request.
+const GOOGLE_MAX_TEXTS = 100;
+const GOOGLE_MAX_CHARS = 10000;
+
+// Google's English is cached like the answers, so a revisit, or a background page
+// that Safari restarted, does not pay for a text twice.
+const englishKeyOf = (text) => "en\u0002" + text;
+
+// Returns a Map of each text → its English, or null when Google gave no answer.
+async function translated(texts, key) {
+    const wanted = [...new Set(texts)];
+    const cached = await cacheGetMany(wanted.map(englishKeyOf));
+    const english = new Map();
+    const requests = [];
+    let chars = Infinity;
+    for (const text of wanted) {
+        if (cached.has(englishKeyOf(text))) {
+            english.set(text, cached.get(englishKeyOf(text)));
+            continue;
+        }
+        if (chars + text.length > GOOGLE_MAX_CHARS || requests.at(-1).length >= GOOGLE_MAX_TEXTS) {
+            requests.push([]);
+            chars = 0;
+        }
+        requests.at(-1).push(text);
+        chars += text.length;
+    }
+    const replies = await Promise.all(requests.map((request) => translateAll(request, key)));
+    replies.forEach((reply, i) => (reply || []).forEach((result, j) => {
+        english.set(requests[i][j], result);
+        if (result) cachePut(englishKeyOf(requests[i][j]), result);
+    }));
+    return replies.every(Boolean) ? english : null;
+}
+
+const FUNCTION_WORDS = new Set(("a an the and or but if that this these those it its he she they them his her their we us our you your i me my " +
+    "who whom whose which what of to in on at by for from with as is are was were be been being am do does did has have had " +
+    "not no so than then there one's own").split(" "));
+const BE = new Set(["be", "is", "are", "was", "were", "been", "being", "am"]);
+const englishWords = (text) => text.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) || [];
+const onlyFunctionWords = (text) => englishWords(text).every((word) => FUNCTION_WORDS.has(word.toLowerCase()));
+
+// The word and what it may be a form of: names → name, studied → study.
+function baseForms(word) {
+    const w = word.toLowerCase().replace(/’/g, "'").replace(/'s$/, "");
+    if (BE.has(w)) return ["be"];
+    const bases = [w];
+    if (w.length < 4) return bases;
+    if (/i(es|ed)$/.test(w)) bases.push(w.slice(0, -3) + "y");
+    for (const ending of ["s", "es", "d", "ed", "ing"]) {
+        if (!w.endsWith(ending) || w.length - ending.length < 3) continue;
+        const stem = w.slice(0, -ending.length);
+        bases.push(stem);
+        if (ending === "ing") bases.push(stem + "e");
+        if (/([^aeiou])\1$/.test(stem)) bases.push(stem.slice(0, -1));
+    }
+    return bases;
+}
+
+const sameWord = (a, b) => {
+    const bases = baseForms(a);
+    return baseForms(b).some((base) => bases.includes(base));
+};
+
+// `phrase` as the English sentence writes it (name → names), or null when the
+// sentence does not have it. The very same words win over another form; when the
+// sentence has several other forms (was, am), only the model can tell which.
+function findIn(sentence, phrase) {
+    const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+    const exact = findAll(same, sentence, phrase);
+    if (exact.length) return exact[0];
+    const forms = findAll(sameWord, sentence, phrase);
+    return new Set(forms.map((form) => form.toLowerCase())).size === 1 ? forms[0] : null;
+}
+
+function findAll(matches, sentence, phrase) {
+    const words = englishWords(sentence);
+    const wanted = englishWords(phrase);
+    const all = [];
+    for (let i = 0; wanted.length && i + wanted.length <= words.length; i++) {
+        if (!wanted.every((word, j) => matches(word, words[i + j]))) continue;
+        const found = words.slice(i, i + wanted.length);
+        // The first word of a sentence has a capital that is not its own.
+        if (i === 0 && wanted[0] === wanted[0].toLowerCase()) found[0] = found[0].toLowerCase();
+        all.push(found.join(" "));
+    }
+    return all;
+}
+
+const MAX_GLOSS_WORDS = 3;
+
+// Google's meaning of a word on its own, or "" when it gave the word back.
+function wordAlone(word, translations) {
+    const english = englishWords(translations.get(word) || "").slice(0, MAX_GLOSS_WORDS).join(" ");
+    return english.toLowerCase() === word ? "" : english;
+}
+
+const optionsOf = (hint) => (hint && Array.isArray(hint.options) ? hint.options : []);
+// The dictionary's meaning shows only when it is not approximate: a hint-only
+// entry (`hidden`) is no gloss, so it needs a meaning from Google like a word
+// with no entry.
+const hasGloss = (hint) => !!hint && !hint.hidden;
+const textsOf = (asks) => asks.map((ask) => ask.sentence)
+    .concat(asks.filter((ask) => !hasGloss(ask.hint)).map((ask) => ask.word));
+const translatedKeyOf = (sentence, word) => keyOf(sentence, word) + "\u0001en";
+
+const validBlocks = (blocks) => blocks.filter((b) =>
+    b && typeof b.text === "string" && Array.isArray(b.words) && b.words.length);
+
+const asksOf = (block) => block.words.map((word, i) => {
+    const sentence = sentenceOf(block.text, word);
+    const hint = (Array.isArray(block.hints) && block.hints[i]) || null;
+    return { word, sentence, hint, key: translatedKeyOf(sentence, word) };
+});
+
+// Settles what the English sentences can settle without the model. Each result
+// maps a word to { gloss, done }: a gloss replaces the one on the page ("" keeps
+// it), and a word that is not done goes on to the model.
+async function handleTranslate(blocks) {
     const key = await googleKey();
-    if (!key || !requests.length) return requests;
-    const english = await translateAll(requests.map((r) => r.text), key);
-    if (!english) return requests;
-    return requests.map((r, i) => (english[i] ? { ...r, translation: english[i] } : r));
+    if (!key) return { on: false };
+    const asks = new Map(validBlocks(blocks).map((b) => [b, asksOf(b)]));
+    const all = [...asks.values()].flat();
+    const cached = await cacheGetMany([...new Set(all.map((ask) => ask.key))]);
+    const open = all.filter((ask) => !cached.has(ask.key));
+    const translations = await translated(textsOf(open), key);
+    if (!translations) return { on: false };
+    const taken = await readTaken(open);
+
+    const settle = ({ word, sentence, hint, key }) => {
+        if (cached.has(key)) return { gloss: cached.get(key), done: true };
+        const english = translations.get(sentence) || "";
+        const alone = hasGloss(hint) ? "" : wordAlone(word, translations);
+        const options = optionsOf(hint);
+        let found = [...options, alone].map((meaning) => findIn(english, meaning)).find(Boolean);
+        // "97 m." is a year when the English sentence has no metres.
+        if (!found && word === "m" && english && !/(?<!\p{L})(k?m|(kilo)?met(re|er)s?)(?!\p{L})/iu.test(english)) found = "year";
+        // "and" or "with" that the English sentence words differently is still
+        // right. A form of "be" is not: it follows the subject (is, am, was).
+        const keep = !!hint && !!hint.keep && options.every(onlyFunctionWords)
+            && !options.some((option) => englishWords(option).some((w) => BE.has(w.toLowerCase())));
+        if (!found && !keep) return { gloss: alone, done: !english };
+        if (found) take(taken, sentence, found);
+        cachePut(key, found || "");
+        return { gloss: found || "", done: true };
+    };
+    const results = blocks.map((b) => (asks.has(b)
+        ? Object.fromEntries(asks.get(b).map((ask) => [ask.word, settle(ask)])) : {}));
+    flushCache();
+    return { on: true, results };
+}
+
+// The English words that settled words of a sentence took: sentence → words.
+// Cached, because the model answers later, maybe to a restarted background page.
+const takenKeyOf = (sentence) => "taken\u0002" + sentence;
+
+async function readTaken(asks) {
+    const sentences = [...new Set(asks.map((ask) => ask.sentence))];
+    const cached = await cacheGetMany(sentences.map(takenKeyOf));
+    return new Map(sentences.map((sentence) => [sentence, cached.get(takenKeyOf(sentence)) || []]));
+}
+
+function take(taken, sentence, found) {
+    taken.set(sentence, taken.get(sentence).concat(englishWords(found).map((w) => w.toLowerCase())));
+    cachePut(takenKeyOf(sentence), taken.get(sentence));
+}
+
+// The model copies neighbours along ("first inhabitants" for gyventojai). Drops
+// the words that other Lithuanian words already took, and small words at the ends.
+function withoutNeighbours(found, english, used, word) {
+    const count = (list, w) => list.filter((other) => other === w).length;
+    const all = englishWords(english).map((w) => w.toLowerCase());
+    const words = englishWords(found).filter((w) => {
+        const lower = w.toLowerCase();
+        return FUNCTION_WORDS.has(lower) || count(used, lower) < count(all, lower);
+    });
+    const droppable = (w) => FUNCTION_WORDS.has(w.toLowerCase()) && !(w === "not" && word.startsWith("ne"));
+    if (words.every((w) => FUNCTION_WORDS.has(w.toLowerCase()))) return words.length === englishWords(found).length ? found : "";
+    while (droppable(words[0])) words.shift();
+    while (droppable(words.at(-1))) words.pop();
+    return words.join(" ");
+}
+
+// The model's answer for a word, checked against the English sentence it was
+// asked to copy from. "" keeps what the page shows.
+function checkedAnswer(answer, { word, sentence, hint }, translations, taken) {
+    const english = translations.get(sentence);
+    const alone = hasGloss(hint) ? "" : wordAlone(word, translations);
+    const copied = findIn(english, answer);
+    const found = copied && withoutNeighbours(copied, english, taken.get(sentence), word);
+    if (!found) return alone;
+    const expected = [...optionsOf(hint), alone].filter(Boolean);
+    if (onlyFunctionWords(found) && expected.length && !expected.some(onlyFunctionWords)) return alone;
+    return found;
 }
 
 const PAUSE_MS = 60 * 1000;
@@ -245,33 +460,62 @@ const pausedReply = (blocks) => ({
     results: blocks.map(() => null)
 });
 
-async function handleGloss(blocks) {
-    const valid = blocks.filter((b) =>
-        b && typeof b.text === "string" && Array.isArray(b.words) && b.words.length);
-    const keysOf = new Map(valid.map((b) => [b, b.words.map((w) => keyOf(sentenceOf(b.text, w), w))]));
-    const cached = await cacheGetMany([...new Set([...keysOf.values()].flat())]);
-
+// What to ask the model: a list of { request, asks, blocks }. With Google's
+// translations each request is one sentence and its English, whichever blocks
+// its words are in; without them it is a block.
+function modelRequests(asksFor, cached, translations) {
     const need = new Map();
-    for (const b of valid) {
-        const missing = b.words.map((_, i) => i).filter((i) => !cached.has(keysOf.get(b)[i]));
+    for (const [b, all] of asksFor) {
+        const missing = all.filter((ask) => !cached.has(ask.key));
         if (!missing.length) continue;
-        const request = { text: b.text, words: missing.map((i) => b.words[i]) };
-        if (Array.isArray(b.hints)) request.hints = missing.map((i) => b.hints[i] || null);
+        if (translations) {
+            for (const ask of missing) {
+                const entry = need.get(ask.sentence) || { asks: [], blocks: [] };
+                if (!entry.asks.some((other) => other.word === ask.word)) entry.asks.push(ask);
+                if (!entry.blocks.includes(b)) entry.blocks.push(b);
+                need.set(ask.sentence, entry);
+            }
+            continue;
+        }
+        const request = { text: b.text, words: missing.map((ask) => ask.word) };
+        if (Array.isArray(b.hints)) request.hints = missing.map((ask) => ask.hint);
         const signature = JSON.stringify(request);
-        const entry = need.get(signature) || { request, keys: missing.map((i) => keysOf.get(b)[i]), blocks: [] };
+        const entry = need.get(signature) || { request, asks: missing, blocks: [] };
         entry.blocks.push(b);
         need.set(signature, entry);
     }
+    return [...need].map(([sentence, entry]) => (entry.request ? entry : {
+        ...entry, request: { text: sentence, words: entry.asks.map((ask) => ask.word), translation: translations.get(sentence) }
+    }));
+}
+
+async function handleGloss(blocks) {
+    const valid = validBlocks(blocks);
+    const asksFor = new Map(valid.map((b) => [b, asksOf(b)]));
+    const all = [...asksFor.values()].flat();
+    const googleApiKey = await googleKey();
+    let cached = googleApiKey ? await cacheGetMany([...new Set(all.map((ask) => ask.key))]) : new Map();
+    const open = all.filter((ask) => !cached.has(ask.key));
+    let translations = googleApiKey ? await translated(textsOf(open), googleApiKey) : null;
+    if (translations && !open.every((ask) => translations.get(ask.sentence))) translations = null;
+    const taken = translations ? await readTaken(open) : null;
+    if (!translations) {
+        for (const [b, asks] of asksFor) {
+            asksFor.set(b, asks.filter((ask) => !(ask.hint && ask.hint.keep))
+                .map((ask) => ({ ...ask, key: keyOf(ask.sentence, ask.word) })));
+        }
+        cached = await cacheGetMany([...new Set([...asksFor.values()].flat().map((ask) => ask.key))]);
+    }
+    const entries = modelRequests(asksFor, cached, translations);
 
     const failed = new Set();
-    if (need.size && Date.now() < pausedUntil) return pausedReply(blocks);
-    if (need.size) {
-        const entries = [...need.values()];
+    if (entries.length && Date.now() < pausedUntil) return pausedReply(blocks);
+    if (entries.length) {
         let resp = null;
         try {
             resp = await browser.runtime.sendNativeMessage(NATIVE_APP_ID, {
                 command: "gloss",
-                blocks: await withTranslations(entries.map((e) => e.request))
+                blocks: entries.map((e) => e.request)
             });
         } catch (e) {
             resp = null;
@@ -290,10 +534,12 @@ async function handleGloss(blocks) {
                     return;
                 }
                 const glosses = Array.isArray(resp.results[i]) ? resp.results[i] : [];
-                e.keys.forEach((key, j) => {
-                    const value = typeof glosses[j] === "string" ? glosses[j] : "";
-                    cachePut(key, value);
-                    cached.set(key, value);
+                e.asks.forEach((ask, j) => {
+                    const answer = typeof glosses[j] === "string" ? glosses[j] : "";
+                    const value = translations ? checkedAnswer(answer, ask, translations, taken) : answer;
+                    cached.set(ask.key, value);
+                    // A word left with no meaning at all is asked again next time.
+                    if (value || hasGloss(ask.hint)) cachePut(ask.key, value);
                 });
             });
             flushCache();
@@ -309,10 +555,9 @@ async function handleGloss(blocks) {
     return {
         available: true,
         results: blocks.map((b) => {
-            if (!keysOf.has(b)) return {};
+            if (!asksFor.has(b)) return {};
             if (failed.has(b)) return null;
-            const keys = keysOf.get(b);
-            return Object.fromEntries(b.words.map((w, i) => [w, cached.get(keys[i]) ?? ""]));
+            return Object.fromEntries(asksFor.get(b).map((ask) => [ask.word, cached.get(ask.key) ?? ""]));
         })
     };
 }
@@ -499,7 +744,10 @@ function reflexiveMeaning(meanings, word) {
     return null;
 }
 
-const negated = (entry) => ({ ...entry, m: entry.m.map((meaning) => "not " + meaning) });
+const NEGATED_IS = { is: "is not", "there is": "there is no" };
+const negated = (entry) => ({
+    ...entry, m: entry.m.map((meaning) => NEGATED_IS[meaning] || "not " + meaning)
+});
 
 // ne- merges with the forms of būti that start with a vowel: ne + esu is
 // nesu, ne + yra is nėra. These come before any other lookup: spelled
@@ -547,6 +795,9 @@ browser.runtime.onMessage.addListener((request) => {
     }
     if (request.command === "lookup" && Array.isArray(request.words)) {
         return handleLookup(request.words);
+    }
+    if (request.command === "translate" && Array.isArray(request.blocks)) {
+        return handleTranslate(request.blocks);
     }
     if (request.command === "gloss" && Array.isArray(request.blocks)) {
         return handleGloss(request.blocks);

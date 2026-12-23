@@ -57,9 +57,11 @@ const REFINE_MAX_BLOCKS = 12;  // text blocks per on-device model request
 // maxWordsPerJob and maxContextWords in GlossCore.swift.
 const REFINE_MAX_WORDS = 20;   // unknown words per on-device model request
 const REFINE_MAX_CONTEXT = 60; // words of text per on-device model request
+const TRANSLATE_MAX_BLOCKS = 40; // text blocks per Google Translate request
 
 let enabled = false;         // running on this page
 let smartEnabled = true;     // use on-device AI for words the dictionary doesn't know
+let googleOn = false;        // correct the dictionary from Google's English sentence
 let mode = "page";
 let hideCommon = 0;          // hide the glosses of words ranked this common or more
 let modelAvailable = null;   // on-device model usable on this device; null until the app answers
@@ -117,10 +119,37 @@ function dictLookup(word) {
 }
 
 // The model picks among several meanings, and confirms or replaces an
-// approximate one (the plain verb's meaning for a prefixed verb).
+// approximate one (the plain verb's meaning for a prefixed verb). With Google
+// Translate on, the English sentence can correct any meaning, a sole one too.
+const hasChoice = (entry) => entry.m.length > 1 || !!entry.approx;
+
 function needsPick(word) {
     const entry = entryFor(word);
-    return !!entry && (entry.m.length > 1 || !!entry.approx) && aiPossible();
+    return !!entry && (googleOn || hasChoice(entry)) && aiPossible();
+}
+
+// What the dictionary knows of a word, for the background: `keep` marks a sole
+// meaning, which the model does not see without a translation; `hidden` marks
+// one the page does not show.
+function hintOf(entry) {
+    const hint = { lemma: entry.l, options: entry.m };
+    if (googleOn && entry.hintOnly) hint.hidden = true;
+    else if (googleOn && !hasChoice(entry)) hint.keep = true;
+    return hint;
+}
+
+// Abbreviations the dictionary reads as another word: 1990 m. is a year, not
+// metres, and pr. m. e. is "before our era".
+const YEAR = { m: ["year"], l: "metai", r: 0 };
+const OUR = { m: ["our"], l: "mūsų", r: 0 };
+
+function abbreviationAt(tokens, i, before, after) {
+    if (tokens[i] !== "m" || !(tokens[i + 1] || "").startsWith(".")) return null;
+    const start = before + tokens.slice(Math.max(i - 3, 0), i).join("");
+    // At the end of a sentence "1500 m." may be a height: the model decides.
+    const rest = tokens.slice(i + 1, i + 4).join("") + (i + 4 > tokens.length ? after : "");
+    if (/(?<!\d)(1\d|20)\d\d\s*$/.test(start) && /^\.(\[\d+\])*(\s*,|\s+[\p{Ll}\d])/u.test(rest)) return YEAR;
+    return /(?<!\p{L})pr\.\s*$/u.test(start) ? OUR : null;
 }
 
 const MAX_PHRASE_WORDS = 3;
@@ -199,9 +228,8 @@ function aiPossible() {
 
 // The facts behind one gloss. `source` says where the gloss's meaning came
 // from: the dictionary's first meaning, an approximate one (a prefixed verb
-// read as its plain verb), or the on-device model.
-function glossInfoFor(token, gloss, context) {
-    const entry = entryFor(token);
+// read as its plain verb), Google's English sentence, or the on-device model.
+function glossInfoFor(token, gloss, context, entry = entryFor(token)) {
     const fromDictionary = showable(entry) && entry.m[0] === gloss;
     return {
         word: token,
@@ -243,11 +271,11 @@ function isName(tokens, i) {
 
 // Replace a text node with ruby elements for the glossed tokens. Unglossed
 // words get their own text node so a later gloss can replace just that word;
-// other runs of text are merged. Returns those candidate parts.
-function splitNode(node, tokens, glosses, picks = new Set()) {
+// other runs of text are merged. Returns those candidate parts. `fixed` holds
+// the entry of each token that is an abbreviation, whose gloss stays.
+function splitNode(node, tokens, glosses, context, picks = new Set(), fixed = []) {
     const fragment = document.createDocumentFragment();
     const candidates = [];
-    const context = contextOf.get(node) || node.nodeValue;
     let run = "";
     const flushRun = () => {
         if (!run) return;
@@ -260,9 +288,9 @@ function splitNode(node, tokens, glosses, picks = new Set()) {
         const gloss = glosses[i];
         if (gloss) {
             flushRun();
-            const ruby = makeRuby(token, gloss, glossInfoFor(token, gloss, context));
+            const ruby = makeRuby(token, gloss, glossInfoFor(token, gloss, context, fixed[i] || undefined));
             fragment.appendChild(ruby);
-            if (picks.has(token.toLowerCase())) candidates.push({ token, lower: token.toLowerCase(), el: ruby, context });
+            if (!fixed[i] && picks.has(token.toLowerCase())) candidates.push({ token, lower: token.toLowerCase(), el: ruby, context });
         } else if (isCandidate(token, gloss)) {
             flushRun();
             const t = document.createTextNode(token);
@@ -281,18 +309,22 @@ function splitNode(node, tokens, glosses, picks = new Set()) {
 // Render one text node from the dictionary, immediately. Returns a record
 // for the AI pass: `unknown` lists the words still missing a gloss, and
 // `parts` is null when nothing matched (the original node is left as is).
-function renderBlock(node) {
+function renderBlock(node, { context, before, after }) {
     const text = node.nodeValue;
     const tokens = mergePhrases(text.match(TOKEN_RE) || []);
+    const fixed = tokens.map((_, i) => abbreviationAt(tokens, i, before, after));
     const hidden = tokens.map((t) => isWordToken(t) && isHidden(t));
-    const glosses = tokens.map((t, i) => (isWordToken(t) && !hidden[i] ? dictLookup(t) : null));
+    const glosses = tokens.map((t, i) => {
+        if (!isWordToken(t) || hidden[i]) return null;
+        return fixed[i] ? fixed[i].m[0] : dictLookup(t);
+    });
 
     const unknown = [];
     const picks = new Set();
     const seen = new Set();
     tokens.forEach((t, i) => {
         const pick = glosses[i] && needsPick(t);
-        if (hidden[i]) return;
+        if (hidden[i] || fixed[i]) return;
         if (!pick && (!isCandidate(t, glosses[i]) || isName(tokens, i))) return;
         const lower = t.toLowerCase();
         if (pick) picks.add(lower);
@@ -303,29 +335,32 @@ function renderBlock(node) {
     });
     const hintFor = (w) => {
         const entry = entryFor(w);
-        return picks.has(w) || (entry && entry.hintOnly) ? { lemma: entry.l, options: entry.m } : null;
+        return picks.has(w) || (entry && entry.hintOnly) ? hintOf(entry) : null;
     };
     const hints = unknown.map(hintFor);
 
-    const record = { node, text, context: contextOf.get(node) || text, unknown, parts: null };
+    const record = { node, text, context, unknown, parts: null };
     if (hints.some(Boolean)) record.hints = hints;
     if (glosses.some(Boolean)) {
-        record.parts = splitNode(node, tokens, glosses, picks);
+        record.parts = splitNode(node, tokens, glosses, context, picks, fixed);
     } else {
         ownNodes.add(node);  // done with it; don't re-scan on later mutations
     }
     return record;
 }
 
-// Apply model glosses ({ lowercased word: gloss }) to an already-rendered block.
-function applyRefinement(record, glossMap) {
+// Apply glosses from `source` ({ lowercased word: gloss }) to an already-rendered
+// block. A later call can replace them, so each part follows its ruby.
+function applyRefinement(record, glossMap, source = "model") {
     if (!record.parts) {
         const node = record.node;
         if (!node.parentNode || node.nodeValue !== record.text) return;
         const tokens = record.text.match(TOKEN_RE) || [];
         const glosses = tokens.map((t) =>
             (isWordToken(t) && !isHidden(t) ? (dictLookup(t) || glossMap[t.toLowerCase()] || null) : null));
-        if (glosses.some(Boolean)) record.parts = splitNode(node, tokens, glosses);
+        if (!glosses.some(Boolean)) return;
+        record.parts = splitNode(node, tokens, glosses, record.context, new Set(record.unknown));
+        for (const { el } of record.parts) if (glossInfo.has(el)) glossInfo.get(el).source = source;
         return;
     }
     for (const part of record.parts) {
@@ -333,10 +368,11 @@ function applyRefinement(record, glossMap) {
         if (!gloss || !part.el.parentNode) continue;
         if (part.el.nodeName === "RUBY") {
             part.el.lastChild.textContent = gloss;
-            glossInfo.set(part.el, { ...glossInfo.get(part.el), source: "model" });
+            glossInfo.set(part.el, { ...glossInfo.get(part.el), source });
         } else {
-            part.el.parentNode.replaceChild(
-                makeRuby(part.token, gloss, { ...glossInfoFor(part.token, gloss, part.context), source: "model" }), part.el);
+            const ruby = makeRuby(part.token, gloss, { ...glossInfoFor(part.token, gloss, part.context), source });
+            part.el.parentNode.replaceChild(ruby, part.el);
+            part.el = ruby;
         }
     }
 }
@@ -368,6 +404,73 @@ function collectTextNodes(root, out) {
     }
 }
 
+// --- Context ----------------------------------------------------------------
+// A link or bold text cuts a sentence into several text nodes. The context of
+// a node is the whole sentences of its paragraph that it is part of.
+
+// The paragraph's text without glosses, its sentences, and where each text node
+// is in it. Text the reader types is left out.
+function readParagraph(block) {
+    let text = "";
+    const places = new Map();
+    const walk = (parent) => {
+        for (let child = parent.firstChild; child; child = child.nextSibling) {
+            if (child.nodeType === Node.TEXT_NODE) {
+                const start = text.length;
+                text += child.nodeValue.replace(/\s+/g, " ");
+                places.set(child, { start, end: text.length });
+            } else if (child.nodeType === Node.ELEMENT_NODE) {
+                if (child.classList.contains(ANNOTATION_CLASS)) text += child.firstChild.textContent;
+                else if (SKIPPED_TAGS.has(child.tagName) || child.isContentEditable) text += " ";
+                else if (child.tagName === "BR" || !isInlineDisplay(child)) text += "\n";
+                else walk(child);
+            }
+        }
+    };
+    walk(block);
+    // Where each sentence ends; the next one starts there.
+    let at = 0;
+    const ends = splitSentences(text).map((sentence) => (at += sentence.length));
+    return { text, places, ends };
+}
+
+function contextIn({ text, places, ends }, node) {
+    const { start, end } = places.get(node);
+    // The first sentence that ends after `position`, by binary search.
+    const sentenceAt = (position) => {
+        let low = 0, high = ends.length - 1;
+        while (low < high) {
+            const middle = (low + high) >> 1;
+            if (ends[middle] > position) high = middle;
+            else low = middle + 1;
+        }
+        return low;
+    };
+    const first = sentenceAt(start);
+    const own = text.slice(first ? ends[first - 1] : 0, ends[sentenceAt(Math.max(end - 1, start))]);
+    return {
+        context: own.replace(/\[\d+\]/g, "").trim(),
+        before: text.slice(Math.max(start - 8, 0), start),
+        after: text.slice(end, end + 8)
+    };
+}
+
+// Node → { context, before, after } for the nodes of a batch, read before the
+// batch is rendered. `before` and `after` are the text on each side of the node.
+function contextsOf(nodes) {
+    const paragraphs = new Map();
+    const contexts = new Map();
+    for (const node of nodes) {
+        const own = contextOf.get(node);
+        const block = own ? null : blockFor(node);
+        if (block && !paragraphs.has(block)) paragraphs.set(block, readParagraph(block));
+        const paragraph = paragraphs.get(block);
+        contexts.set(node, paragraph && paragraph.places.has(node)
+            ? contextIn(paragraph, node) : { context: own || node.nodeValue, before: "", after: "" });
+    }
+    return contexts;
+}
+
 // --- Timing (shown in the Web Inspector console) ----------------------------
 
 let t0 = 0;
@@ -383,14 +486,18 @@ function logTiming(label) {
 // nav/menus/footers last), then document order:
 //   1. Render: dictionary glosses, 25 blocks at a time, after one lookup
 //      message to the background page for the batch's new words.
-//   2. Refine: words the dictionary didn't know go to the on-device model,
-//      several blocks per request. One request at a time.
+//   2. Translate (when Google Translate is on): the English sentences correct
+//      the dictionary and fill in the words it lacks.
+//   3. Refine: words still open go to the on-device model, several blocks per
+//      request. One request at a time.
 // Work runs only while the tab is in the foreground.
 
 const pendingByElement = new Map();  // Element -> item still collecting text nodes
 const itemsByElement = new Map();    // Element -> Set of unfinished items
 const renderQueue = [];
+const translateQueue = [];
 const refineQueue = [];
+let translating = false;
 let rendering = false;
 let refining = false;
 let enqueueSeq = 0;
@@ -445,6 +552,7 @@ function ensureViewportObserver() {
         if (changed) {
             sortQueue(renderQueue);
             pumpRender();
+            pumpTranslate();
             pumpRefine();
         }
     }, { rootMargin: "100px" });
@@ -506,18 +614,18 @@ function isVisible() {
     return document.visibilityState === "visible";
 }
 
-function renderItem(item) {
+function renderItem(item, contexts) {
     if (pendingByElement.get(item.el) === item) pendingByElement.delete(item.el);
     const records = [];
     for (const node of item.nodes) {
         if (!node.parentNode || !isProcessable(node)) continue;
-        const record = renderBlock(node);
+        const record = renderBlock(node, contexts.get(node));
         if (record.parts) logTiming("first gloss");
         if (record.unknown.length) records.push(record);
     }
     if (records.length && aiPossible()) {
         item.records = records;
-        refineQueue.push(item);
+        (googleOn ? translateQueue : refineQueue).push(item);
     } else {
         finishItem(item);
     }
@@ -539,7 +647,9 @@ async function pumpRender() {
                 if (gen !== generation) return;
                 continue;
             }
-            items.forEach(renderItem);
+            const contexts = contextsOf(items.flatMap((item) => [...item.nodes].filter((node) => node.parentNode)));
+            items.forEach((item) => renderItem(item, contexts));
+            pumpTranslate();
             pumpRefine();
         }
         if (!renderQueue.length) logTiming("dictionary pass done");
@@ -550,6 +660,80 @@ async function pumpRender() {
 
 const countWords = (text) => (text.match(/\p{L}+/gu) || []).length;
 
+// The request for some records: the text nodes of one sentence share a block,
+// so its text is sent once. `blockOf` gives each record's place in the reply.
+function requestFor(records) {
+    const byContext = new Map();
+    const blockOf = new Map();
+    for (const record of records) {
+        if (!byContext.has(record.context)) byContext.set(record.context, { index: byContext.size, words: new Map() });
+        const { index, words } = byContext.get(record.context);
+        blockOf.set(record, index);
+        record.unknown.forEach((word, i) => {
+            if (!words.has(word)) words.set(word, (record.hints && record.hints[i]) || null);
+        });
+    }
+    const blocks = [...byContext].map(([text, { words }]) => {
+        const hints = [...words.values()];
+        return hints.some(Boolean) ? { text, words: [...words.keys()], hints } : { text, words: [...words.keys()] };
+    });
+    return { blocks, blockOf };
+}
+
+function keepWords(record, isOpen) {
+    const open = record.unknown.map((_, i) => i).filter((i) => isOpen(record.unknown[i], record.hints && record.hints[i]));
+    record.unknown = open.map((i) => record.unknown[i]);
+    if (record.hints) record.hints = open.map((i) => record.hints[i]);
+}
+
+// Stage 2: Google's English sentences, for every block on screen at once.
+async function pumpTranslate() {
+    if (translating || !aiActive() || !translateQueue.length) return;
+    translating = true;
+    const gen = generation;
+    try {
+        while (enabled && isVisible() && aiActive()) {
+            sortQueue(translateQueue);
+            const batch = [];
+            let blocks = 0;
+            while (translateQueue.length && translateQueue[0].visible
+                && (!batch.length || blocks + translateQueue[0].records.length <= TRANSLATE_MAX_BLOCKS)) {
+                blocks += translateQueue[0].records.length;
+                batch.push(translateQueue.shift());
+            }
+            if (!batch.length) break;
+            const records = batch.flatMap((item) => item.records);
+            const request = requestFor(records);
+            let res = null;
+            try {
+                res = await browser.runtime.sendMessage({ command: "translate", blocks: request.blocks });
+            } catch (e) {
+                res = null;
+            }
+            if (gen !== generation) return;  // disabled meanwhile
+            const results = res && res.on && Array.isArray(res.results) ? res.results : null;
+            for (const record of records) {
+                const found = results && results[request.blockOf.get(record)];
+                if (found) {
+                    applyRefinement(record, Object.fromEntries(Object.entries(found).map(([w, r]) => [w, r.gloss])), "google");
+                    keepWords(record, (word) => !(found[word] && found[word].done));
+                } else {
+                    keepWords(record, (_, hint) => !(hint && hint.keep));
+                }
+            }
+            for (const item of batch) {
+                item.records = item.records.filter((record) => record.unknown.length);
+                if (item.records.length && aiPossible()) refineQueue.push(item);
+                else finishItem(item);
+            }
+            if (results) logTiming("first Google gloss");
+            pumpRefine();
+        }
+    } finally {
+        if (gen === generation) translating = false;
+    }
+}
+
 // Take the next batch for the model: visible blocks from the front of the
 // queue, staying within the size limits. Blocks off screen wait for the
 // viewport observer.
@@ -558,18 +742,21 @@ function takeRefineBatch() {
     let blocks = 0;
     let words = 0;
     let context = 0;
+    const seen = new Set();  // the text nodes of one sentence share its text
     while (refineQueue.length) {
         const item = refineQueue[0];
         if (!item.visible) break;
         const n = item.records.length;
         const w = item.records.reduce((sum, r) => sum + r.unknown.length, 0);
-        const c = item.records.reduce((sum, r) => sum + countWords(r.context), 0);
+        const contexts = [...new Set(item.records.map((r) => r.context))].filter((text) => !seen.has(text));
+        const c = contexts.reduce((sum, text) => sum + countWords(text), 0);
         if (batch.length && (blocks + n > REFINE_MAX_BLOCKS || words + w > REFINE_MAX_WORDS ||
             context + c > REFINE_MAX_CONTEXT)) break;
         batch.push(refineQueue.shift());
         blocks += n;
         words += w;
         context += c;
+        contexts.forEach((text) => seen.add(text));
     }
     return batch;
 }
@@ -604,6 +791,7 @@ function pauseRefine(ms) {
 // The model can't be used: the dictionary glosses stay as they are.
 function giveUpRefining() {
     modelAvailable = false;
+    translateQueue.splice(0).forEach(finishItem);
     refineQueue.splice(0).forEach(finishItem);
 }
 
@@ -625,10 +813,11 @@ async function checkModel() {
         return;
     }
     modelAvailable = true;
+    pumpTranslate();
     pumpRefine();
 }
 
-// Stage 2: on-device model for the words the dictionary didn't know.
+// Stage 3: the on-device model, for the words that are still open.
 async function pumpRefine() {
     if (refining || pauseTimer || !aiActive() || !refineQueue.length) return;
     refining = true;
@@ -639,9 +828,7 @@ async function pumpRefine() {
             const batch = takeRefineBatch();
             if (!batch.length) break;
             const records = batch.flatMap((item) => item.records);
-            const blocks = records.map((r) => (r.hints
-                ? { text: r.context, words: r.unknown, hints: r.hints }
-                : { text: r.context, words: r.unknown }));
+            const { blocks, blockOf } = requestFor(records);
 
             let res = null;
             try {
@@ -658,8 +845,8 @@ async function pumpRefine() {
             }
             if (res && res.paused) {
                 const results = Array.isArray(res.results) ? res.results : [];
-                records.forEach((record, i) => {
-                    if (results[i]) applyRefinement(record, results[i]);
+                records.forEach((record) => {
+                    if (results[blockOf.get(record)]) applyRefinement(record, results[blockOf.get(record)]);
                 });
                 refineQueue.unshift(...batch);
                 pauseRefine(res.retryInMs);
@@ -667,8 +854,8 @@ async function pumpRefine() {
             }
             const results = (res && Array.isArray(res.results)) ? res.results : null;
             const failed = new Set();
-            records.forEach((record, i) => {
-                const glosses = results ? results[i] : null;
+            records.forEach((record) => {
+                const glosses = results ? results[blockOf.get(record)] : null;
                 if (glosses) applyRefinement(record, glosses);
                 else failed.add(record);
             });
@@ -694,6 +881,7 @@ async function pumpRefine() {
 document.addEventListener("visibilitychange", () => {
     if (enabled && isVisible()) {
         pumpRender();
+        pumpTranslate();
         pumpRefine();
     }
 });
@@ -802,6 +990,7 @@ function sourceLine(info, shown) {
         const n = showable(entry) ? entry.m.indexOf(shown) + 1 : 0;
         return n ? `On-device AI picked meaning ${n}` : "On-device AI meaning";
     }
+    if (info.source === "google") return "Matched to Google's translation of the sentence";
     if (info.source === "approximate") {
         return entry && entry.from ? `Approximate: the meaning of ${entry.from}` : "Approximate meaning";
     }
@@ -819,11 +1008,29 @@ function wiktionaryUrl(info) {
 // One storage.local key for each lemma ("saved:kurti"), so two tabs that save
 // different words never write the same record.
 
-const SENTENCE_RE = /[^.!?;\n]+[.!?;\n]*/g;
+// Abbreviations whose full stop does not end a sentence (1990 m. kovo 11 d.).
+// A single letter never does. background.js has the same rule; keep them in step.
+const ABBREVIATIONS = new Set(["pr", "tūkst", "mln", "mlrd", "žr", "pvz", "kt", "pan", "vad", "nr", "šv", "dr", "prof", "doc", "gen", "kun", "vysk", "pav", "psl", "angl", "lot", "vok", "rus", "lenk", "pranc", "liet", "red", "sud", "val", "min", "proc", "vnt", "apsk", "sav", "raj", "mst", "gyv"]);
+const SENTENCE_END_RE = /[!?;\n]+|\.+(?=(?:\[\d+\])*(?:\s+["„“(]?[\p{Lu}\d]|\s*$))/gu;
+
+function splitSentences(text) {
+    const sentences = [];
+    let start = 0;
+    for (const end of text.matchAll(SENTENCE_END_RE)) {
+        const before = /(\p{L}+)$/u.exec(text.slice(start, end.index));
+        const at = end.index + end[0].length;
+        const abbreviation = before && (before[1].length === 1 || ABBREVIATIONS.has(before[1].toLowerCase()));
+        if (end[0] === "." && abbreviation && at < text.trimEnd().length) continue;
+        sentences.push(text.slice(start, at));
+        start = at;
+    }
+    if (text.slice(start).trim()) sentences.push(text.slice(start));
+    return sentences.length ? sentences : [text];
+}
 
 // The sentence of `text` that holds `word`, or the whole text.
 function sentenceOf(text, word) {
-    const sentences = text.match(SENTENCE_RE) || [text];
+    const sentences = splitSentences(text);
     const found = sentences.find((sentence) =>
         (sentence.toLowerCase().match(/\p{L}+/gu) || []).includes(word));
     return (found || text).trim();
@@ -1265,6 +1472,7 @@ function disable() {
     enabled = false;
     generation++;
     rendering = false;
+    translating = false;
     refining = false;
     stopWatchingLanguage();
     stopObserver();
@@ -1279,6 +1487,7 @@ function disable() {
     pendingByElement.clear();
     itemsByElement.clear();
     renderQueue.length = 0;
+    translateQueue.length = 0;
     refineQueue.length = 0;
     retryTimers.forEach(clearTimeout);
     retryTimers.clear();
@@ -1291,13 +1500,14 @@ function disable() {
 // --- Settings ---------------------------------------------------------------
 // The popup writes the settings to storage.local; every open tab follows them.
 
-const SETTING_KEYS = ["enabled", "smart", "mode", "hideCommon"];
+const SETTING_KEYS = ["enabled", "smart", "google", "googleKey", "mode", "hideCommon"];
 const MODES = ["page", "hover", "select"];
 
 function settingsFrom(stored) {
     return {
         enabled: stored.enabled !== false,
         smart: stored.smart !== false,
+        google: stored.google === true && typeof stored.googleKey === "string" && !!stored.googleKey.trim(),
         mode: MODES.includes(stored.mode) ? stored.mode : "page",
         hideCommon: Number(stored.hideCommon) || 0
     };
@@ -1312,8 +1522,9 @@ async function readSettings() {
 }
 
 async function applySettings(next) {
-    const changed = next.smart !== smartEnabled || next.mode !== mode || next.hideCommon !== hideCommon;
+    const changed = next.smart !== smartEnabled || next.google !== googleOn || next.mode !== mode || next.hideCommon !== hideCommon;
     smartEnabled = next.smart;
+    googleOn = next.google;
     mode = next.mode;
     hideCommon = next.hideCommon;
     // A changed setting re-scans from scratch so it applies to the whole page.
