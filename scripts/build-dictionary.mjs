@@ -33,7 +33,7 @@ const STRESS_MARKS = /[\u0300\u0301\u0303]/g
 const DOT_OVER_I = /([ij]\u0328?)\u0307/g
 const withoutStress = (text) => text.normalize('NFD').replace(DOT_OVER_I, '$1').replace(STRESS_MARKS, '').normalize('NFC')
 
-export function shortGloss(text) {
+function shortGloss(text) {
   const first = text
     .replace(/\([^)]*\)/g, ' ')
     .split(/[;,:]/)[0]
@@ -42,7 +42,7 @@ export function shortGloss(text) {
   return first.split(/\s+/).slice(0, MAX_GLOSS_WORDS).join(' ')
 }
 
-export function readWiktionary(lines) {
+function readWiktionary(lines) {
   const lemmas = new Map()
   const formOf = []
   for (const line of lines) {
@@ -83,7 +83,7 @@ export function readWiktionary(lines) {
 // English Wiktionary's translation tables name Lithuanian words that have no
 // Lithuanian entry of their own (heritage → paveldas). Each pair is
 // [Lithuanian word, English headword]; the English headword is the meaning.
-export function translationsOf(entry) {
+function translationsOf(entry) {
   if (entry.lang_code !== 'en' || SKIPPED_POS.has(entry.pos)) return []
   const english = (entry.word || '').trim()
   if (!english || english.split(/\s+/).length > MAX_GLOSS_WORDS || !/^[A-Za-z][A-Za-z' -]*$/.test(english)) return []
@@ -103,7 +103,7 @@ export function translationsOf(entry) {
 // Hunspell lists as a headword (so it is a base form, with forms of its own).
 // Its meanings are the English words that name it most often. Returns how
 // many lemmas it added.
-export function addTranslated(lemmas, pairs, heads) {
+function addTranslated(lemmas, pairs, heads) {
   const counts = new Map()
   for (const [word, english] of pairs) {
     if (lemmas.has(word) || !heads.has(word)) continue
@@ -121,11 +121,10 @@ export function addTranslated(lemmas, pairs, heads) {
   return counts.size
 }
 
-// Streams the gzipped English dump (about 3.4 GB of JSON lines) and parses
+// Reads the English dump line by line (about 3.4 GB of JSON lines) and parses
 // only the lines that hold a Lithuanian translation.
-async function readTranslations(path) {
+async function readTranslations(lines) {
   const pairs = []
-  const lines = createInterface({ input: createReadStream(path).pipe(createGunzip()), crlfDelay: Infinity })
   for await (const line of lines) {
     if (!line.includes('"lang_code": "lt"')) continue
     pairs.push(...translationsOf(JSON.parse(line)))
@@ -142,7 +141,7 @@ function splitFlags(flags, mode) {
 
 const NEGATING_PREFIXES = new Set(['ne', 'nebe'])
 
-export function parseAffixes(affText) {
+function parseAffixes(affText) {
   const rules = new Map()
   const negating = new Set()
   let mode = 'char'
@@ -174,7 +173,7 @@ function applySuffix(word, entry) {
   return word.slice(0, word.length - entry.strip.length) + entry.add
 }
 
-export function expandHunspell(dicText, affixes, negatable = new Set()) {
+function expandHunspell(dicText, affixes, negatable) {
   const forms = new Map()
   const lines = dicText.split(/\r?\n/)
   for (const line of lines.slice(/^\d+\s*$/.test(lines[0] || '') ? 1 : 0)) {
@@ -199,7 +198,7 @@ export function expandHunspell(dicText, affixes, negatable = new Set()) {
   return forms
 }
 
-export function readFrequency(text) {
+function readFrequency(text) {
   const ranks = new Map()
   for (const line of text.split(/\r?\n/)) {
     const word = (line.split(' ')[0] || '').toLowerCase()
@@ -208,7 +207,7 @@ export function readFrequency(text) {
   return ranks
 }
 
-export function writeDictionary(lemmas, hunspellForms, negatable = new Set(), ranks = new Map()) {
+function writeDictionary(lemmas, hunspellForms, negatable, ranks) {
   const lines = []
   for (const [lemma, { meanings, forms }] of [...lemmas].sort(([a], [b]) => a.localeCompare(b, 'lt'))) {
     const all = new Set(forms)
@@ -223,6 +222,17 @@ export function writeDictionary(lemmas, hunspellForms, negatable = new Set(), ra
     lines.push(columns.join('\t'))
   }
   return lines.join('\n') + '\n'
+}
+
+// Builds the text of lt-en.tsv from its sources: `wiktionary` and `english` as
+// lines of JSON (english may be a stream), the others as whole files.
+export async function buildDictionary({ wiktionary, english, dic, aff, frequency }) {
+  const lemmas = readWiktionary(wiktionary)
+  const negatable = new Set()
+  const forms = expandHunspell(dic, parseAffixes(aff), negatable)
+  const translated = addTranslated(lemmas, await readTranslations(english), new Set(forms.keys()))
+  const tsv = writeDictionary(lemmas, forms, negatable, readFrequency(frequency))
+  return { tsv, lemmas: lemmas.size, translated }
 }
 
 async function download(url, path) {
@@ -254,18 +264,18 @@ async function main() {
   await download(SOURCES.frequency, work + 'lt_50k.txt')
   await download(SOURCES.frequencyLicense, work + 'FrequencyWords-LICENSE')
 
-  const lemmas = readWiktionary(await readLines(work + 'lithuanian.jsonl'))
-  const affixes = parseAffixes(readFileSync(work + 'lt.aff', 'utf8'))
-  const negatable = new Set()
-  const forms = expandHunspell(readFileSync(work + 'lt.dic', 'utf8'), affixes, negatable)
-  const ranks = readFrequency(readFileSync(work + 'lt_50k.txt', 'utf8'))
-  const translated = addTranslated(lemmas, await readTranslations(work + 'english.jsonl.gz'), new Set(forms.keys()))
+  const { tsv, lemmas, translated } = await buildDictionary({
+    wiktionary: await readLines(work + 'lithuanian.jsonl'),
+    english: createInterface({ input: createReadStream(work + 'english.jsonl.gz').pipe(createGunzip()), crlfDelay: Infinity }),
+    dic: readFileSync(work + 'lt.dic', 'utf8'),
+    aff: readFileSync(work + 'lt.aff', 'utf8'),
+    frequency: readFileSync(work + 'lt_50k.txt', 'utf8')
+  })
   console.log(`${translated} lemmas from English translation tables`)
-  const out = writeDictionary(lemmas, forms, negatable, ranks)
 
   const target = root + 'Shared (Extension)/Resources/dictionary/'
   mkdirSync(target, { recursive: true })
-  writeFileSync(target + 'lt-en.tsv', out)
+  writeFileSync(target + 'lt-en.tsv', tsv)
   writeFileSync(target + 'LICENSE-hunspell-lt.txt',
     readFileSync(work + 'AUTHORS', 'utf8') + '\n' + readFileSync(work + 'COPYING', 'utf8'))
   writeFileSync(target + 'LICENSE-frequencywords.txt', [
@@ -280,7 +290,7 @@ async function main() {
     'Licensed under CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/',
     ''
   ].join('\n'))
-  console.log(`${lemmas.size} lemmas, ${(out.length / 1e6).toFixed(1)} MB → ${target}lt-en.tsv`)
+  console.log(`${lemmas} lemmas, ${(tsv.length / 1e6).toFixed(1)} MB → ${target}lt-en.tsv`)
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await main()

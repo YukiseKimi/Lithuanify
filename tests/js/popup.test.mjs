@@ -43,7 +43,7 @@ test('the popup links to the Saved words page with the number of saved words', a
   assert.deepEqual(popup.created, [{ url: 'safari-web-extension://lithuanify/saved.html' }])
 })
 
-test('turning on Google Translate shows the key field, and the key is saved as typed', async () => {
+test('turning on Google Translate shows the key field, and the key is saved without the spaces around it', async () => {
   const stored = { mode: 'page' }
   const popup = await loadPopup(stored)
   const google = popup.document.getElementById('google')

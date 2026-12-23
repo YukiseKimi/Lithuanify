@@ -159,7 +159,7 @@ test('when the share sheet fails, Export CSV copies the file to the clipboard in
   const share = async () => { throw Object.assign(new Error('not allowed'), { name: 'NotAllowedError' }) }
   const page = await loadSaved({ 'saved:šalis': word('šalis', 'country', 'a', 100) }, { touch: true, share })
   await page.pressExport()
-  assert.deepEqual(page.handed, [{ via: 'clipboard', text: '﻿lemma,meaning,sentence\r\n"šalis","country","a"\r\n' }])
+  assert.deepEqual(page.handed, [{ via: 'clipboard', text: '\uFEFFlemma,meaning,sentence\r\n"šalis","country","a"\r\n' }])
   assert.equal(page.exportLabel(), 'Copied as CSV')
 })
 

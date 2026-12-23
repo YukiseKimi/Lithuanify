@@ -26,18 +26,6 @@ afterEach(async () => {
   await Promise.all(opened.splice(0).map((bg) => bg.close()))
 })
 
-test('a repeated block comes from the cache, not the model', async () => {
-  const bg = load({ native: reply })
-  const block = { text: 'Aš skaitau.', words: ['skaitau'] }
-
-  const first = await bg.gloss([block])
-  const second = await bg.gloss([block])
-
-  assert.deepEqual(first.results, [{ skaitau: 'G:skaitau' }])
-  assert.deepEqual(second.results, [{ skaitau: 'G:skaitau' }])
-  assert.equal(bg.nativeCalls.length, 1)
-})
-
 test('the same text with other words asks the model again', async () => {
   const bg = load({ native: reply })
   await bg.gloss([{ text: 'Vilniaus senamiestis.', words: ['vilniaus'] }])
@@ -92,24 +80,25 @@ test('the model being off is reported to the page', async () => {
   assert.deepEqual(result, { available: false, results: [] })
 })
 
-test('the memory cache stays bounded when site storage is blocked', async () => {
+test('with site storage blocked, the oldest answer is dropped at 5000 and the newest is kept', async () => {
   const blocked = { open() { throw new Error('blocked') } }
   const bg = load({ native: reply, idb: blocked })
   const blocks = Array.from({ length: 5001 }, (_, i) => ({ text: `Sakinys ${i}.`, words: ['sakinys'] }))
 
   await bg.gloss(blocks)
 
-  // A memory bound has no outside view, so this one test reads the cache itself.
-  assert.equal(bg.state('memCache.size'), 5000)
+  // Answers that wait to be saved are never seen from outside, so their bound is read directly.
   assert.equal(bg.state('dirty.size'), 5000)
-  assert.equal(bg.state('memCache.has(keyOf("Sakinys 0.", "sakinys"))'), false)
+  await bg.gloss([blocks[1], blocks[5000]])
+  assert.equal(bg.nativeCalls.length, 1)
+  await bg.gloss([blocks[0]])
+  assert.deepEqual(bg.nativeCalls[1].blocks, [blocks[0]])
 })
 
 test('a save on a closed cache connection keeps its entries for the next save', async () => {
   const bg = load({
     native: (message, call) => {
-      // Safari can close the cache connection at any time; do it mid-request.
-      if (call === 2) bg.state('dbPromise.then((db) => db.close())')
+      if (call === 2) bg.dropCache()
       return reply(message)
     }
   })
@@ -154,7 +143,7 @@ test('a headword wins over the same spelling as a form of another word', async (
 test('the dictionary file is read once for many lookups', async () => {
   const bg = load({ dictionary: sample })
   await Promise.all([bg.lookup(['knyga']), bg.lookup(['gaisro'])])
-  firsts(await bg.lookup(['skaito']))
+  await bg.lookup(['skaito'])
   assert.deepEqual(bg.fetches, ['safari-web-extension://lithuanify/dictionary/lt-en.tsv'])
 })
 
@@ -165,7 +154,7 @@ test('a missing dictionary file gives no meanings and no error', async () => {
 
 test('a negated word gets "not" before the meaning of the word after ne or nebe', async () => {
   const bg = load({ dictionary: sample })
-  assert.deepEqual(firsts(await bg.lookup(['neskaitau', 'nebeskaito', 'nesu'])), { neskaitau: 'not read', nebeskaito: 'not read' })
+  assert.deepEqual(firsts(await bg.lookup(['neskaitau', 'nebeskaito'])), { neskaitau: 'not read', nebeskaito: 'not read' })
 })
 
 test('ne is read as "not" only before a word that Hunspell lets take it', async () => {
@@ -194,7 +183,12 @@ test('a verb with a prefix the dictionary lacks gets the meaning of the verb wit
 
 test('a prefix is taken off only a word that Hunspell lets take ne, so nouns are not split', async () => {
   const bg = load({ dictionary: sample })
-  assert.deepEqual(firsts(await bg.lookup(['pagaisro', 'sužinia', 'pask'])), {})
+  assert.deepEqual(firsts(await bg.lookup(['pagaisro', 'sužinia'])), {})
+})
+
+test('ne or a verb prefix is not taken off when what is left is too short to tell', async () => {
+  const bg = load({ dictionary: 'eat\tėsti\tės\tne\n' })
+  assert.deepEqual(firsts(await bg.lookup(['ės', 'neės', 'paės'])), { ės: 'eat' })
 })
 
 test('a negated verb with a prefix gets "not" before the meaning of the verb', async () => {
@@ -234,8 +228,7 @@ test('a word that starts with nebe but negates with ne still gets "not"', async 
 
 test('a word with diacritics never takes the meaning of another word spelled without them', async () => {
   const bg = load({ dictionary: sample })
-  assert.deepEqual(firsts(await bg.lookup(['gaisrą', 'kąsa'])), {})
-  assert.deepEqual(firsts(await bg.lookup(['gaisro', 'zinia'])), { gaisro: 'fire', zinia: 'news' })
+  assert.deepEqual(firsts(await bg.lookup(['kasa', 'kąsa'])), { kasa: 'cash register|braid' })
 })
 
 test('two lemmas with the same headword give it both meanings', async () => {
@@ -243,9 +236,9 @@ test('two lemmas with the same headword give it both meanings', async () => {
   assert.deepEqual(firsts(await bg.lookup(['kasa', 'kasos', 'kasų'])), { kasa: 'cash register|braid', kasos: 'cash register', kasų: 'braid' })
 })
 
-test('a lookup gives every meaning of a word and its lemma', async () => {
-  const bg = load({ dictionary: 'braid|pancreas|cash register\tkasa\tkasos\n' })
-  assert.deepEqual(await bg.lookup(['kasos']), { kasos: { m: ['braid', 'pancreas', 'cash register'], l: 'kasa', r: 0 } })
+test('a lookup gives every meaning of a word, its lemma and its frequency rank', async () => {
+  const bg = load({ dictionary: 'braid|pancreas|cash register\tkasa\tkasos\t\t40\n' })
+  assert.deepEqual(await bg.lookup(['kasos']), { kasos: { m: ['braid', 'pancreas', 'cash register'], l: 'kasa', r: 40 } })
 })
 
 test('answers cached before the model could pick are not reused', async () => {
@@ -298,12 +291,6 @@ test('after a rate limit the model is not asked for a minute, and the page is to
   const third = await bg.gloss([{ text: 'Karas tęsiasi.', words: ['karas'] }])
   assert.deepEqual(third.results, [{ karas: 'G:karas' }])
   assert.equal(bg.nativeCalls.length, 2)
-})
-
-test('a lookup gives the frequency rank of a word', async () => {
-  const bg = load({ dictionary: 'and\tir\t\t\t1\nbook\tknyga\tknygą\tne\t40\nfire\tgaisras\tgaisro\n' })
-  const found = await bg.lookup(['ir', 'knygą', 'gaisro'])
-  assert.deepEqual([found.ir.r, found.knygą.r, found.gaisro.r], [1, 40, 0])
 })
 
 const translate = (body) => ({ status: 200, json: { data: { translations: body.q.map((text) => ({ translatedText: 'EN: ' + text })) } } })

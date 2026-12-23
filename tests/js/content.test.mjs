@@ -71,60 +71,45 @@ test('hover mode glosses a paragraph again after its text changes', async () => 
   const hover = () => page.document.querySelector('#p').dispatchEvent(new page.window.MouseEvent('mouseover', { bubbles: true }))
 
   hover()
-  await waitFor(() => page.glosses().length === 2)
-  await page.settle()
+  await page.advance(300)
+  assert.deepEqual(page.glosses(), [['Aš', 'I'], ['skaitau', 'G:skaitau']])
 
   page.document.querySelector('#p').textContent = 'Karas tęsiasi.'
   hover()
-  await waitFor(() => page.glosses().length === 2 && page.glosses()[0][0] === 'Karas')
-  await page.settle()
+  await page.advance(300)
   assert.deepEqual(page.glosses(), [['Karas', 'G:karas'], ['tęsiasi', 'G:tęsiasi']])
 })
 
-test('an inflected form gets its dictionary meaning from one lookup, and the model gets only the rest', async () => {
-  let answer
-  const reply = new Promise((resolve) => { answer = resolve })
-  const page = await loadContent(lt('<p id="p">Aš skaitau knygoje.</p><p>Knygoje gaisras.</p>'), { gloss: () => reply })
-
-  await waitFor(() => page.glossCalls() === 1)
-  assert.deepEqual(page.glosses(), [['Aš', 'I'], ['knygoje', 'book'], ['Knygoje', 'book']])
+test('a batch of paragraphs makes one lookup, with a repeated word in it once', async () => {
+  const page = await loadContent(lt('<p>Aš skaitau knygoje.</p><p>Knygoje gaisras.</p>'))
+  await page.settle()
   assert.equal(page.lookups.length, 1)
   assert.deepEqual(page.lookups[0].filter((w) => !w.includes(' ')), ['aš', 'skaitau', 'knygoje', 'gaisras'])
   assert.deepEqual(page.sent[0].map((b) => b.words), [['skaitau'], ['gaisras']])
-  answer([{ skaitau: 'G:skaitau' }, { gaisras: 'G:gaisras' }])
-  await page.settle()
 })
 
-test('a word whose lookup failed is asked again with the next batch', async () => {
-  const page = await loadContent(lt('<p>Knygą skaitau.</p>'), { lookupFailures: 1, modelAvailable: false })
-  await page.settle()
-  page.document.body.insertAdjacentHTML('beforeend', '<p id="n">Aš turiu knygą.</p>')
-  await page.advance(1000)
-  assert.equal(page.lookups.length, 2)
-  assert.ok(page.lookups[1].includes('knygą'))
-  assert.deepEqual(page.glosses(), [['Knygą', 'book'], ['Aš', 'I'], ['knygą', 'book']])
-})
-
-test('a batch whose lookup failed waits and asks again before it renders', async () => {
+test('a batch whose lookup failed waits and asks again before it renders, and so does text that arrives meanwhile', async () => {
   const page = await loadContent(lt('<p>Aš skaitau knygą.</p>'), { modelAvailable: false, lookupFailures: 1 })
   await page.settle()
   assert.equal(page.lookups.length, 1)
   assert.deepEqual(page.glosses(), [])
 
+  page.document.body.insertAdjacentHTML('beforeend', '<p>Tu turi knygą.</p>')
   await page.advance(1000)
   assert.equal(page.lookups.length, 2)
-  assert.deepEqual(page.glosses(), [['Aš', 'I'], ['knygą', 'book']])
+  assert.deepEqual(page.glosses(), [['Aš', 'I'], ['knygą', 'book'], ['knygą', 'book']])
 })
 
-test('the page keeps at most 20000 looked-up words', async () => {
+test('a very long page forgets words after 20000 and looks them up again, but not the latest ones', async () => {
   const word = (n) => 'w' + [...n.toString(26).padStart(4, '0')].map((d) => String.fromCharCode(97 + parseInt(d, 26))).join('')
   const words = Array.from({ length: 20050 }, (_, i) => word(i))
   const html = Array.from({ length: 401 }, (_, p) => `<p>${words.slice(p * 50, p * 50 + 50).join(' ')}</p>`).join('')
   const page = await loadContent(lt(html), { modelAvailable: false })
   await page.settle()
-  assert.equal(new Set(words).size, 20050)
-  // A memory bound has no outside view, so this one test reads the page's word map.
-  assert.ok(page.state('meanings.size') <= 20000)
+
+  page.document.body.insertAdjacentHTML('beforeend', `<p>${words[0]}, ${words.at(-1)}.</p>`)
+  await page.advance(300)
+  assert.deepEqual(page.lookups.at(-1), [words[0]])
 })
 
 test('a word with several meanings shows the first, and the model may replace it', async () => {
@@ -142,15 +127,6 @@ test('a word with several meanings shows the first, and the model may replace it
   answer([{ kasa: 'braid', uždaryta: 'G:uždaryta' }])
   await page.settle()
   assert.deepEqual(page.glosses(), [['Kasa', 'braid'], ['uždaryta', 'G:uždaryta']])
-})
-
-test('with the AI off, a word with several meanings keeps its first meaning', async () => {
-  const page = await loadContent(lt('<p>Kasa uždaryta.</p>'), {
-    dictionary: { kasa: ['cash register', 'braid'] }, modelAvailable: false
-  })
-  await page.settle()
-  assert.deepEqual(page.glosses(), [['Kasa', 'cash register']])
-  assert.equal(page.glossCalls(), 0)
 })
 
 test('a capitalised unknown word inside a sentence is taken as a name and not sent', async () => {

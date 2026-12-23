@@ -33,6 +33,7 @@ export async function waitFor(check, { timeout = 3000, every = 10 } = {}) {
 // finish its work without reading the page's own variables.
 export function fakeBrowser(stored = {}, { runtime = {}, tabs = {}, i18n = { getMessage: () => '' } } = {}) {
   const listeners = []
+  const messageListeners = []
   let inFlight = 0
   const track = (fn) => async (...args) => {
     inFlight += 1
@@ -68,8 +69,14 @@ export function fakeBrowser(stored = {}, { runtime = {}, tabs = {}, i18n = { get
     browser: {
       i18n,
       storage: { local: wrap({ get, set, remove }), onChanged: { addListener: (listener) => listeners.push(listener) } },
-      runtime: { onMessage: { addListener() {} }, ...wrap(runtime) },
+      runtime: { onMessage: { addListener: (listener) => messageListeners.push(listener) }, ...wrap(runtime) },
       tabs: wrap(tabs)
+    },
+    // Sends a message the way another part of the extension does: the first
+    // listener that returns a promise answers it; undefined when none does.
+    send: async (message) => {
+      const answers = messageListeners.map((listener) => listener(plain(message)))
+      return plain(await answers.find((answer) => answer !== undefined))
     }
   }
 }
@@ -94,10 +101,10 @@ export async function settled(fake) {
   await waitFor(() => { quiet = fake.busy() ? 0 : quiet + 1; return quiet >= 3 }, { every: 5 })
 }
 
-// The page's timers. Short ones run on real time; long ones (a retry after a
-// failure, the language re-check after the page changes) wait until the test
+// The page's timers. Short ones run on real time; long ones (the hover delay, a
+// retry after a failure, the language re-check after the page changes) wait until the test
 // moves the clock with advance(), so no test sleeps through them.
-const LONG_MS = 500
+const LONG_MS = 300
 
 function installClock(window) {
   let now = 0
@@ -260,7 +267,6 @@ export async function loadContent(html, { hideCommon = 0, mode = 'page', modelAv
         if (observer.targets.has(el)) observer.callback([{ isIntersecting: true, target: el }])
       }
     },
-    state: (expression) => window.eval(expression),
     // Waits until the page has no browser call in flight and no short timer
     // pending, twice in a row. Long timers wait for advance().
     settle: async () => {
@@ -304,7 +310,16 @@ export function loadBackground({ native = () => ({ available: true, results: [] 
   class ClockDate extends Date {
     static now() { return now }
   }
-  const { browser } = fakeBrowser(plain(settings), {
+  // The cache connections the page opens, as Safari sees them.
+  const connections = []
+  const trackedIdb = {
+    open: (...args) => {
+      const request = idb.open(...args)
+      request.addEventListener('success', () => connections.push(request.result))
+      return request
+    }
+  }
+  const { browser, send } = fakeBrowser(plain(settings), {
     runtime: {
       sendNativeMessage: async (_id, message) => {
         nativeCalls.push(plain(message))
@@ -314,7 +329,7 @@ export function loadBackground({ native = () => ({ available: true, results: [] 
   })
   browser.runtime.getURL = (path) => 'safari-web-extension://lithuanify/' + path
   const context = vm.createContext({
-    indexedDB: idb,
+    indexedDB: trackedIdb,
     IDBKeyRange,
     console: { ...console, warn: () => {} },
     Date: ClockDate,
@@ -336,21 +351,22 @@ export function loadBackground({ native = () => ({ available: true, results: [] 
     browser
   })
   vm.runInContext(backgroundSource, context)
-  let closed = false
-  const close = async () => {
-    if (closed) return
-    closed = true
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    await vm.runInContext('dbPromise ? dbPromise.then((db) => db && db.close()) : null', context)
-  }
+  // Safari can close the cache connection at any time.
+  const dropCache = () => connections.splice(0).forEach((db) => db.close())
   return {
-    gloss: async (blocks) => plain(await context.handleGloss(blocks)),
-    lookup: async (words) => plain(await context.handleLookup(words)),
+    gloss: (blocks) => send({ command: 'gloss', blocks }),
+    lookup: (words) => send({ command: 'lookup', words }),
     advance: (ms) => { now += ms },
     fetches,
     googleCalls,
     nativeCalls,
-    close,
+    dropCache,
+    // Closes the page once the save it started after its last answer has begun;
+    // a closing connection still finishes that save.
+    close: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      dropCache()
+    },
     state: (expression) => vm.runInContext(expression, context)
   }
 }
