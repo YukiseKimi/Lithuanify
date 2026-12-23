@@ -334,47 +334,124 @@ function merge(a, b) {
     };
 }
 
-function parseDictionary(text) {
-    const byWord = new Map();
-    const lemmas = text.split("\n").map((line) => line.split("\t")).filter((cols) => cols.length >= 2)
-        .map(([glosses, lemma, forms = "", ne, rank]) => ({
-            lemma, forms, entry: { m: glosses.split("|"), l: lemma, ne: ne === "ne", r: Number(rank) || 0 }
-        }));
-    const add = (word, entry) => {
-        const known = byWord.get(word);
-        byWord.set(word, known ? merge(known, entry) : entry);
-    };
-    for (const { lemma, entry } of lemmas) add(lemma, entry);
-    const headwords = new Set(byWord.keys());
-    for (const { forms, entry } of lemmas) {
-        for (const form of forms.split(" ")) {
-            if (form && !headwords.has(form)) add(form, entry);
+// The dictionary stays in memory as the bytes of its file. An index over them
+// is all that a load builds: a hash table of where each lemma and form starts,
+// keyed by the word without its marks. A lookup reads the lines it needs, so
+// waking the background page doesn't cost an object for each of 460,000 forms.
+const TAB = 9, NEWLINE = 10, SPACE = 32;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+// Code point → its plain letter, for the marked letters. In UTF-8 each is two
+// bytes, the first 0xC4 or 0xC5.
+const PLAIN = new Uint8Array(0x180);
+for (const [marked, plain] of Object.entries(DIACRITICS)) PLAIN[marked.charCodeAt(0)] = plain.charCodeAt(0);
+
+// The plain letter of the marked letter at `at`, or 0 when there is none.
+const plainAt = (bytes, at) => ((bytes[at] & 0xFE) === 0xC4 ? PLAIN[((bytes[at] & 0x1F) << 6) | (bytes[at + 1] & 0x3F)] : 0);
+
+const HASH_SEED = 0x811C9DC5; // FNV-1a
+const hashByte = (hash, byte) => Math.imul(hash ^ byte, 0x01000193);
+const firstSlot = (hash, slots) => (hash ^ (hash >>> 15)) & (slots.length - 1);
+
+function parseDictionary(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let separators = 1;
+    for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] === SPACE || bytes[i] === TAB || bytes[i] === NEWLINE) separators++;
+    }
+    // At least a third of the slots stay empty, so a search soon ends. A slot
+    // holds a word's offset × 2, plus 1 for a form; 0 is empty (no word is at
+    // offset 0, where the first line's meanings are).
+    let slotCount = 2;
+    while (slotCount < separators * 1.5) slotCount *= 2;
+    const slots = new Uint32Array(slotCount);
+    let size = 0;
+    // Columns: meanings, lemma, forms, ne, rank.
+    let column = 0, start = 0, hash = HASH_SEED;
+    for (let i = 0; i <= bytes.length; i++) {
+        const byte = i < bytes.length ? bytes[i] : NEWLINE;
+        if (byte === TAB || byte === NEWLINE || (byte === SPACE && column === 2)) {
+            if (i > start && (column === 1 || column === 2)) {
+                let slot = firstSlot(hash, slots);
+                while (slots[slot]) slot = (slot + 1) & (slotCount - 1);
+                slots[slot] = start * 2 + (column - 1);
+                size++;
+            }
+            if (byte === TAB) column++;
+            if (byte === NEWLINE) column = 0;
+            start = i + 1;
+            hash = HASH_SEED;
+        } else if (column === 1 || column === 2) {
+            const plain = plainAt(bytes, i);
+            hash = hashByte(hash, plain || byte);
+            if (plain) i++;
         }
     }
-    const unmarked = new Map();
-    for (const [word, entry] of byWord) {
-        if (!MARKED.test(word)) continue;
-        const key = foldWord(word);
-        if (byWord.has(key)) continue;
-        const known = unmarked.get(key);
-        unmarked.set(key, known ? merge(known, entry) : entry);
-    }
-    return { byWord, unmarked, size: byWord.size };
+    return { bytes, slots, size };
 }
 
-function entryOf(meanings, word) {
-    const entry = meanings.byWord.get(word);
-    if (entry) return entry;
-    if (MARKED.test(word)) return null;
-    return meanings.unmarked.get(word) || null;
+// Where the word at `start` ends, if without its marks it is `plain`; else -1.
+function endOfMatch(bytes, start, isForm, plain) {
+    let at = start;
+    for (const byte of plain) {
+        const letter = plainAt(bytes, at);
+        if ((letter || bytes[at]) !== byte) return -1;
+        at += letter ? 2 : 1;
+    }
+    const after = bytes[at];
+    const ends = at >= bytes.length || after === TAB || after === NEWLINE || (isForm && after === SPACE);
+    return ends ? at : -1;
+}
+
+function readEntry(bytes, wordStart) {
+    const start = bytes.lastIndexOf(NEWLINE, wordStart) + 1;
+    const end = bytes.indexOf(NEWLINE, wordStart);
+    const text = (from, to) => decoder.decode(bytes.subarray(from, to));
+    const lineEnd = end < 0 ? bytes.length : end;
+    const nextTab = (from) => {
+        const tab = bytes.indexOf(TAB, from);
+        return tab < 0 || tab > lineEnd ? lineEnd : tab;
+    };
+    const glossesEnd = nextTab(start);
+    const lemmaEnd = nextTab(glossesEnd + 1);
+    const formsEnd = nextTab(lemmaEnd + 1);
+    const [ne, rank] = text(formsEnd + 1, lineEnd).split("\t");
+    return {
+        m: text(start, glossesEnd).split("|"), l: text(glossesEnd + 1, lemmaEnd), ne: ne === "ne", r: Number(rank) || 0
+    };
+}
+
+function entryOf({ bytes, slots }, word) {
+    const plain = encoder.encode(foldWord(word));
+    const found = [];
+    for (let slot = firstSlot(plain.reduce(hashByte, HASH_SEED), slots); slots[slot]; slot = (slot + 1) & (slots.length - 1)) {
+        const isForm = slots[slot] % 2 === 1;
+        const start = (slots[slot] - isForm) / 2;
+        const end = endOfMatch(bytes, start, isForm, plain);
+        if (end >= 0) found.push({ start, isForm, spelling: decoder.decode(bytes.subarray(start, end)) });
+    }
+    // Meanings merge in this order: lemmas first, then forms, each in file order.
+    found.sort((a, b) => a.isForm - b.isForm || a.start - b.start);
+    const read = (matches) => matches.map(({ start }) => readEntry(bytes, start)).reduce(merge);
+    // A spelling that is a lemma is never read as a form of another lemma.
+    const meaning = (spelling) => {
+        const same = found.filter((match) => match.spelling === spelling);
+        return read(same[0].isForm ? same : same.filter((match) => !match.isForm));
+    };
+    const spellings = [...new Set(found.map((match) => match.spelling))];
+    if (spellings.includes(word)) return meaning(word);
+    // Typed without marks, a word stands for every marked spelling of it.
+    if (MARKED.test(word) || !spellings.length) return null;
+    return spellings.map(meaning).reduce(merge);
 }
 
 function loadDictionary() {
     if (!dictionaryPromise) {
         dictionaryPromise = fetch(browser.runtime.getURL("dictionary/lt-en.tsv"))
-            .then((response) => (response.ok ? response.text() : ""))
+            .then((response) => (response.ok ? response.arrayBuffer() : new ArrayBuffer(0)))
             .then(parseDictionary)
-            .catch(() => parseDictionary(""))
+            .catch(() => parseDictionary(new ArrayBuffer(0)))
             .then((meanings) => {
                 if (meanings.size === 0) dictionaryPromise = null;
                 return meanings;
@@ -427,11 +504,11 @@ const negated = (entry) => ({ ...entry, m: entry.m.map((meaning) => "not " + mea
 // ne- merges with the forms of būti that start with a vowel: ne + esu is
 // nesu, ne + yra is nėra. These come before any other lookup: spelled
 // without its marks, nesu would otherwise read as nešu ("I carry").
-const NEGATED_BE = { nesu: "esu", nesi: "esi", nesame: "esame", nesate: "esate", nesam: "esam", nesat: "esat", nėra: "yra" };
+const NEGATED_BE = new Map(Object.entries({ nesu: "esu", nesi: "esi", nesame: "esame", nesate: "esate", nesam: "esam", nesat: "esat", nėra: "yra" }));
 
 function meaningOf(meanings, word) {
-    if (NEGATED_BE[word]) {
-        const be = entryOf(meanings, NEGATED_BE[word]);
+    if (NEGATED_BE.has(word)) {
+        const be = entryOf(meanings, NEGATED_BE.get(word));
         if (be) return negated({ m: be.m, l: be.l || "būti", r: 0 });
     }
     const entry = entryOf(meanings, word);
