@@ -92,7 +92,14 @@ google.addEventListener("change", () => {
 });
 
 googleKey.addEventListener("change", () => {
-    browser.storage.local.set({ googleKey: googleKey.value.trim() });
+    googleKey.value = googleKey.value.replace(/\s+/g, "");
+    browser.storage.local.set({ googleKey: googleKey.value });
+});
+
+googleKey.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    googleKey.blur();
 });
 
 smart.addEventListener("change", () => {

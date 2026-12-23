@@ -69,6 +69,31 @@ test('the popup shows Google Translate as it was left, with its key', async () =
   assert.equal(popup.document.getElementById('google-key').value, 'saved-key')
 })
 
+test('the Google key is plain text the reader can select and copy, and the keyboard leaves it as typed', async () => {
+  const popup = await loadPopup({ google: true, googleKey: 'saved-key' })
+  const key = popup.document.getElementById('google-key')
+  assert.notEqual(key.type, 'password')
+  assert.equal(key.disabled, false)
+  for (const name of ['autocapitalize', 'autocorrect', 'autocomplete']) assert.equal(key.getAttribute(name), 'off')
+  key.select()
+  assert.equal(key.value.slice(key.selectionStart, key.selectionEnd), 'saved-key')
+})
+
+test('a key pasted with a line break in it is saved whole, and Enter saves instead of adding a line', async () => {
+  const stored = { google: true }
+  const popup = await loadPopup(stored)
+  const key = popup.document.getElementById('google-key')
+  key.focus()
+  key.value = 'my-\nkey\n'
+  const enter = new popup.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+  key.dispatchEvent(enter)
+  assert.equal(enter.defaultPrevented, true)
+  assert.notEqual(popup.document.activeElement, key)
+
+  key.dispatchEvent(new popup.window.Event('change'))
+  assert.equal(stored.googleKey, 'my-key')
+})
+
 test('Google Translate needs the on-device AI: off or unavailable, the switch is greyed out and says why', async () => {
   const popup = await loadPopup({ google: true, googleKey: 'k' })
   const google = popup.document.getElementById('google')

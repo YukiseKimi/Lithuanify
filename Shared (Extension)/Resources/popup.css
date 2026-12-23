@@ -199,7 +199,9 @@ h1 {
 .google-key {
     box-sizing: border-box;
     width: 100%;
-    font: inherit;
+    font: 13px ui-monospace, monospace;
+    resize: none;
+    word-break: break-all;
     padding: 5px 8px;
     border: 1px solid #ccc;
     border-radius: 6px;
