@@ -231,6 +231,26 @@ test('a word with diacritics never takes the meaning of another word spelled wit
   assert.deepEqual(firsts(await bg.lookup(['kasa', 'kąsa'])), { kasa: 'cash register|braid' })
 })
 
+test('a word typed without diacritics gets the meanings of every word it can stand for, lemmas first', async () => {
+  const bg = load({ dictionary: 'carry\tnešti\tnėša\t\t30\nitch\tniežti\tnęša\nnose\tnešą\t\t\t20\n' })
+  assert.deepEqual(await bg.lookup(['nesa', 'nėša']), {
+    nesa: { m: ['nose', 'carry', 'itch'], l: null, r: 20 },
+    nėša: { m: ['carry'], l: 'nešti', r: 30 }
+  })
+})
+
+test('a phrase is found whole, with or without diacritics, and not by its first word', async () => {
+  const bg = load({ dictionary: 'Merry Christmas\tlinksmų kalėdų\t\nbook\tknyga\tknygos' })
+  assert.deepEqual(firsts(await bg.lookup(['linksmų kalėdų', 'linksmu kaledu', 'linksmų', 'knygos'])), {
+    'linksmų kalėdų': 'Merry Christmas', 'linksmu kaledu': 'Merry Christmas', knygos: 'book'
+  })
+})
+
+test('an English word that names a JavaScript built-in has no meaning and does not break the lookup', async () => {
+  const bg = load({ dictionary: sample })
+  assert.deepEqual(firsts(await bg.lookup(['constructor', 'knyga'])), { knyga: 'book' })
+})
+
 test('two lemmas with the same headword give it both meanings', async () => {
   const bg = load({ dictionary: sample })
   assert.deepEqual(firsts(await bg.lookup(['kasa', 'kasos', 'kasų'])), { kasa: 'cash register|braid', kasos: 'cash register', kasų: 'braid' })

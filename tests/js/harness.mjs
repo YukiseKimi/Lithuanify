@@ -335,6 +335,8 @@ export function loadBackground({ native = () => ({ available: true, results: [] 
     Date: ClockDate,
     setTimeout,
     clearTimeout,
+    TextEncoder,
+    TextDecoder,
     fetch: async (url, init = {}) => {
       if (String(url).startsWith('https://translation.googleapis.com/')) {
         const body = JSON.parse(init.body)
@@ -345,8 +347,8 @@ export function loadBackground({ native = () => ({ available: true, results: [] 
       }
       fetches.push(url)
       if (fetches.length <= fetchFailures) throw new Error('not readable yet')
-      if (dictionary === null) return { ok: false, status: 404, text: async () => '' }
-      return { ok: true, status: 200, text: async () => dictionary }
+      if (dictionary === null) return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+      return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(dictionary).buffer }
     },
     browser
   })
