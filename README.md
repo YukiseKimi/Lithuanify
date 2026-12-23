@@ -93,7 +93,8 @@ server, so the feature is off until you add one.
      would block Lithuanify, whose requests come from the extension, not from a
      website or an app with a bundle header.
 5. In Safari, open the Lithuanify toolbar popup, turn on **Google Translate**,
-   and paste the key into the field under it.
+   and paste the key into the field under it. The key stays readable there, so
+   you can check it or copy it again later.
 6. Open a new Lithuanian page. If Safari asks to allow Lithuanify on
    `translation.googleapis.com`, allow it.
 
