@@ -52,7 +52,11 @@ const TOKEN_RE = /[\p{L}]+|[^\p{L}]+/gu;
 
 const RENDER_BATCH = 25;
 const REFINE_MAX_BLOCKS = 12;  // text blocks per on-device model request
-const REFINE_MAX_WORDS = 40;   // unknown words per on-device model request
+// A request's meanings all arrive together, after its last model turn. So a
+// request holds about what fits in one turn: keep these two in step with
+// maxWordsPerJob and maxContextWords in GlossCore.swift.
+const REFINE_MAX_WORDS = 20;   // unknown words per on-device model request
+const REFINE_MAX_CONTEXT = 60; // words of text per on-device model request
 
 let enabled = false;         // running on this page
 let smartEnabled = true;     // use on-device AI for words the dictionary doesn't know
@@ -544,6 +548,8 @@ async function pumpRender() {
     }
 }
 
+const countWords = (text) => (text.match(/\p{L}+/gu) || []).length;
+
 // Take the next batch for the model: visible blocks from the front of the
 // queue, staying within the size limits. Blocks off screen wait for the
 // viewport observer.
@@ -551,15 +557,19 @@ function takeRefineBatch() {
     const batch = [];
     let blocks = 0;
     let words = 0;
+    let context = 0;
     while (refineQueue.length) {
         const item = refineQueue[0];
         if (!item.visible) break;
         const n = item.records.length;
         const w = item.records.reduce((sum, r) => sum + r.unknown.length, 0);
-        if (batch.length && (blocks + n > REFINE_MAX_BLOCKS || words + w > REFINE_MAX_WORDS)) break;
+        const c = item.records.reduce((sum, r) => sum + countWords(r.context), 0);
+        if (batch.length && (blocks + n > REFINE_MAX_BLOCKS || words + w > REFINE_MAX_WORDS ||
+            context + c > REFINE_MAX_CONTEXT)) break;
         batch.push(refineQueue.shift());
         blocks += n;
         words += w;
+        context += c;
     }
     return batch;
 }
