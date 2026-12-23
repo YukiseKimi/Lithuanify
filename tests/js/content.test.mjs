@@ -20,37 +20,6 @@ test('dictionary words show before the model answers, and only unknown words go 
   assert.deepEqual(page.glosses(), [['Aš', 'I'], ['skaitau', 'G:skaitau'], ['knygą', 'book']])
 })
 
-test('meanings of the first paragraphs show while the model is still working on the next ones', async () => {
-  let answer
-  const later = new Promise((resolve) => { answer = resolve })
-  const glossed = (blocks) => blocks.map((b) => Object.fromEntries(b.words.map((w) => [w, 'G:' + w])))
-  const paragraph = (letter) => 'aš ' + [...'abcdefghijkl'].map((c) => letter + c + 'ą').join(' ')
-  const page = await loadContent(lt(['x', 'y'].map((l) => `<p>${paragraph(l)}</p>`).join('')), {
-    gloss: async (blocks, call) => { if (call > 1) await later; return glossed(blocks) }
-  })
-
-  await waitFor(() => page.glossCalls() === 2)
-  assert.deepEqual(page.sent.map((blocks) => blocks.map((b) => b.words.length)), [[12], [12]])
-  const shown = () => page.glosses().map(([word]) => word)
-  assert.ok(shown().includes('xaą'))
-  assert.ok(!shown().includes('yaą'))
-
-  answer()
-  await page.settle()
-  assert.ok(shown().includes('yaą'))
-})
-
-test('short paragraphs share one model request, and long ones with few unknown words do not', async () => {
-  const short = await loadContent(lt('<p>Aš skaitau.</p><p>Aš rašau.</p><p>Aš einu.</p>'))
-  await short.settle()
-  assert.equal(short.glossCalls(), 1)
-
-  const long = (word) => `<p>${'aš '.repeat(39)}${word}</p>`
-  const page = await loadContent(lt(long('skaitau') + long('rašau')))
-  await page.settle()
-  assert.deepEqual(page.sent.map((blocks) => blocks.map((b) => b.words)), [[['skaitau']], [['rašau']]])
-})
-
 test('a page that is not Lithuanian gets no glosses', async () => {
   const page = await loadContent('<!doctype html><html lang="en"><body><p>This is a book.</p></body></html>')
   await page.settle()
@@ -201,6 +170,37 @@ test('a paragraph far below the screen gets dictionary meanings but waits for th
   page.scrollTo('#far')
   await waitFor(() => page.glosses().length === 5)
   assert.deepEqual(page.sent.flat().map((b) => b.text), ['Aš skaitau.', 'Aš rašau knygą.'])
+})
+
+test('meanings of the first paragraphs show while the model is still working on the next ones', async () => {
+  let answer
+  const later = new Promise((resolve) => { answer = resolve })
+  const glossed = (blocks) => blocks.map((b) => Object.fromEntries(b.words.map((w) => [w, 'G:' + w])))
+  const paragraph = (letter) => 'aš ' + [...'abcdefghijkl'].map((c) => letter + c + 'ą').join(' ')
+  const page = await loadContent(lt(['x', 'y'].map((l) => `<p>${paragraph(l)}</p>`).join('')), {
+    gloss: async (blocks, call) => { if (call > 1) await later; return glossed(blocks) }
+  })
+
+  await waitFor(() => page.glossCalls() === 2)
+  assert.deepEqual(page.sent.map((blocks) => blocks.map((b) => b.words.length)), [[12], [12]])
+  const shown = () => page.glosses().map(([word]) => word)
+  assert.ok(shown().includes('xaą'))
+  assert.ok(!shown().includes('yaą'))
+
+  answer()
+  await page.settle()
+  assert.ok(shown().includes('yaą'))
+})
+
+test('short paragraphs share one model request, and long ones with few unknown words do not', async () => {
+  const short = await loadContent(lt('<p>Aš skaitau.</p><p>Aš rašau.</p><p>Aš einu.</p>'))
+  await short.settle()
+  assert.equal(short.glossCalls(), 1)
+
+  const long = (word) => `<p>${'aš '.repeat(39)}${word}</p>`
+  const page = await loadContent(lt(long('skaitau') + long('rašau')))
+  await page.settle()
+  assert.deepEqual(page.sent.map((blocks) => blocks.map((b) => b.words)), [[['skaitau']], [['rašau']]])
 })
 
 test('hiding common words leaves a common word bare and does not send it to the model', async () => {
