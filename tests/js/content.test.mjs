@@ -20,6 +20,63 @@ test('dictionary words show before the model answers, and only unknown words go 
   assert.deepEqual(page.glosses(), [['Aš', 'I'], ['skaitau', 'G:skaitau'], ['knygą', 'book']])
 })
 
+// An app that has not yet said whether the on-device model can be used.
+function slowModelStatus() {
+  let answer
+  const status = new Promise((resolve) => { answer = resolve })
+  return { modelStatus: () => status, answer: (available) => answer({ available }) }
+}
+
+test('dictionary words show before the app says whether the model is available, and the model refines them after', async () => {
+  const { modelStatus, answer } = slowModelStatus()
+  const page = await loadContent(lt('<p>Kasa uždaryta.</p>'), {
+    dictionary: { kasa: ['cash register', 'braid'] }, modelStatus,
+    gloss: () => [{ kasa: 'braid', uždaryta: 'closed' }]
+  })
+  await waitFor(() => page.glosses().length > 0)
+  assert.deepEqual(page.glosses(), [['Kasa', 'cash register']])
+  assert.equal(page.glossCalls(), 0)
+
+  answer(true)
+  await page.settle()
+  assert.deepEqual(page.sent, [[{
+    text: 'Kasa uždaryta.', words: ['kasa', 'uždaryta'],
+    hints: [{ lemma: null, options: ['cash register', 'braid'] }, null]
+  }]])
+  assert.deepEqual(page.glosses(), [['Kasa', 'braid'], ['uždaryta', 'closed']])
+})
+
+test('a late answer that the model is unavailable leaves the dictionary meanings, and nothing goes to the model', async () => {
+  const { modelStatus, answer } = slowModelStatus()
+  const page = await loadContent(lt('<p>Aš skaitau knygą.</p>'), { modelStatus })
+  await waitFor(() => page.glosses().length > 0)
+
+  answer(false)
+  await page.settle()
+  page.document.body.insertAdjacentHTML('beforeend', '<p>Tu turi knygą.</p>')
+  await page.advance(1000)
+  assert.deepEqual(page.glosses(), [['Aš', 'I'], ['knygą', 'book'], ['knygą', 'book']])
+  assert.equal(page.glossCalls(), 0)
+})
+
+test('an answer about the model that comes after a restart does not count for the new run', async () => {
+  const first = slowModelStatus()
+  const second = slowModelStatus()
+  const answers = [first, second]
+  const page = await loadContent(lt('<p>Aš skaitau knygą.</p>'), { modelStatus: () => answers.shift().modelStatus() })
+  await waitFor(() => page.glosses().length > 0)
+  page.changeSettings({ enabled: false })
+  await waitFor(() => page.glosses().length === 0)
+  page.changeSettings({ enabled: true })
+  await waitFor(() => page.glosses().length > 0 && answers.length === 0)
+
+  first.answer(false)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  second.answer(true)
+  await page.settle()
+  assert.deepEqual(page.glosses(), [['Aš', 'I'], ['skaitau', 'G:skaitau'], ['knygą', 'book']])
+})
+
 test('a page that is not Lithuanian gets no glosses', async () => {
   const page = await loadContent('<!doctype html><html lang="en"><body><p>This is a book.</p></body></html>')
   await page.settle()

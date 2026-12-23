@@ -142,7 +142,7 @@ function installClock(window) {
 
 const sampleDictionary = { aš: 'I', knygą: 'book', knygoje: 'book' }
 
-export async function loadContent(html, { hideCommon = 0, mode = 'page', modelAvailable = true, gloss = glossAll, dictionary = sampleDictionary, lookupFailures = 0, reply = null, offscreen = null, stored: initial = {} } = {}) {
+export async function loadContent(html, { hideCommon = 0, mode = 'page', modelAvailable = true, modelStatus = null, gloss = glossAll, dictionary = sampleDictionary, lookupFailures = 0, reply = null, offscreen = null, stored: initial = {} } = {}) {
   const dom = new JSDOM(html, { runScripts: 'dangerously', pretendToBeVisual: true })
   const { window } = dom
   const clock = installClock(window)
@@ -182,7 +182,7 @@ export async function loadContent(html, { hideCommon = 0, mode = 'page', modelAv
   const fake = fakeBrowser({ mode, hideCommon, ...initial }, {
     runtime: {
       sendMessage: async (message) => {
-        if (message.command === 'modelStatus') return { available: modelAvailable }
+        if (message.command === 'modelStatus') return modelStatus ? modelStatus() : { available: modelAvailable }
         if (message.command === 'lookup') {
           lookups.push(plain(message.words))
           if (lookups.length <= lookupFailures) throw new Error('background gone')

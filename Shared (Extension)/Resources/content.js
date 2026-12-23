@@ -58,7 +58,7 @@ let enabled = false;         // running on this page
 let smartEnabled = true;     // use on-device AI for words the dictionary doesn't know
 let mode = "page";
 let hideCommon = 0;          // hide the glosses of words ranked this common or more
-let modelAvailable = false;  // on-device model usable on this device
+let modelAvailable = null;   // on-device model usable on this device; null until the app answers
 let pageIsLithuanian = false;
 let generation = 0;          // bumped on disable, so in-flight work is dropped
 
@@ -116,7 +116,7 @@ function dictLookup(word) {
 // approximate one (the plain verb's meaning for a prefixed verb).
 function needsPick(word) {
     const entry = entryFor(word);
-    return !!entry && (entry.m.length > 1 || !!entry.approx) && aiActive();
+    return !!entry && (entry.m.length > 1 || !!entry.approx) && aiPossible();
 }
 
 const MAX_PHRASE_WORDS = 3;
@@ -182,7 +182,13 @@ async function learnWords(items) {
 }
 
 function aiActive() {
-    return smartEnabled && modelAvailable;
+    return smartEnabled && modelAvailable === true;
+}
+
+// The AI is ready, or the app has not said yet. Words for the model are queued
+// meanwhile, so that they can go to it if it turns out to be available.
+function aiPossible() {
+    return smartEnabled && modelAvailable !== false;
 }
 
 // --- Rendering --------------------------------------------------------------
@@ -505,7 +511,7 @@ function renderItem(item) {
         if (record.parts) logTiming("first gloss");
         if (record.unknown.length) records.push(record);
     }
-    if (records.length && aiActive()) {
+    if (records.length && aiPossible()) {
         item.records = records;
         refineQueue.push(item);
     } else {
@@ -585,6 +591,33 @@ function pauseRefine(ms) {
     }, Math.max(Number(ms) || 0, 0));
 }
 
+// The model can't be used: the dictionary glosses stay as they are.
+function giveUpRefining() {
+    modelAvailable = false;
+    refineQueue.splice(0).forEach(finishItem);
+}
+
+// Ask the app whether the model can be used. The dictionary pass does not wait
+// for the answer; the words it queued for the model do.
+async function checkModel() {
+    const gen = generation;
+    modelAvailable = null;
+    let available = false;
+    try {
+        const status = await browser.runtime.sendMessage({ command: "modelStatus" });
+        available = !!(status && status.available);
+    } catch (e) {
+        available = false;
+    }
+    if (gen !== generation) return;  // disabled while waiting
+    if (!available) {
+        giveUpRefining();
+        return;
+    }
+    modelAvailable = true;
+    pumpRefine();
+}
+
 // Stage 2: on-device model for the words the dictionary didn't know.
 async function pumpRefine() {
     if (refining || pauseTimer || !aiActive() || !refineQueue.length) return;
@@ -609,9 +642,8 @@ async function pumpRefine() {
             if (gen !== generation) return;  // disabled meanwhile
 
             if (res && res.available === false) {
-                modelAvailable = false;
                 batch.forEach(finishItem);
-                refineQueue.splice(0).forEach(finishItem);
+                giveUpRefining();
                 break;
             }
             if (res && res.paused) {
@@ -1205,19 +1237,12 @@ async function enable() {
 }
 
 async function start() {
+    const gen = generation;
     injectStyles();
     knownKeys = await readKnown();
+    if (gen !== generation) return;  // disabled while waiting
     document.addEventListener("click", onGlossTap, true);
-    const gen = generation;
-    if (smartEnabled) {
-        try {
-            const status = await browser.runtime.sendMessage({ command: "modelStatus" });
-            modelAvailable = !!(status && status.available);
-        } catch (e) {
-            modelAvailable = false;
-        }
-    }
-    if (gen !== generation || !enabled) return;  // disabled while waiting
+    if (smartEnabled) checkModel();
     if (mode === "page") {
         annotateRoots([document.body]);
         startObserver();
