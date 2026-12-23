@@ -80,6 +80,8 @@ public enum GlossCore {
     Lithuanian word.
     """
 
+    // content.js sizes its requests to fit one job (REFINE_MAX_WORDS and
+    // REFINE_MAX_CONTEXT), so meanings show after each turn.
     static let maxWordsPerJob = 20
     static let maxContextWords = 60
     static let maxGlossWords = 3
