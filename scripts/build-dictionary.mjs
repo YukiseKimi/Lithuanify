@@ -33,13 +33,41 @@ const STRESS_MARKS = /[\u0300\u0301\u0303]/g
 const DOT_OVER_I = /([ij]\u0328?)\u0307/g
 const withoutStress = (text) => text.normalize('NFD').replace(DOT_OVER_I, '$1').replace(STRESS_MARKS, '').normalize('NFC')
 
+// Words whose Wiktionary gloss describes their grammar or misses a meaning.
+// "yra" is "is" as often as "there is", the only meaning Wiktionary gives it.
+const MEANING_FIXES = new Map([['savo', ["one's own"]], ['yra', ['is', 'there is']]])
+
+// A gloss that only points at another word: "alternative form of vienamè:
+// locative singular masculine of vienas", "adverbial participle of būti".
+const POINTER = /^(?:[a-z/-]+ )*(?:form|spelling|participle|padalyvis|pusdalyvis|singular|plural|clipping|abbreviation|initialism|acronym) of /i
+const EXTRA = /[(“]+([^()“”]+)[”)]+/
+
+// What a sense that points at another word gives: its lemma, or for an
+// abbreviation the English that Wiktionary adds (BVP → gross domestic product).
+function pointerOf(sense, gloss) {
+  const [alt] = sense.alt_of || []
+  if (!alt && !POINTER.test(gloss)) return null
+  if (/\b(?:abbreviation|initialism|acronym) of /i.test(gloss)) {
+    const english = EXTRA.exec(gloss)
+    return { meaning: english ? shortGloss(english[1]) : null }
+  }
+  const target = gloss.replace(EXTRA, '').trim().match(/ of ([^\s,;:.]+)[.]?$/)
+  return { lemma: withoutStress((target ? target[1] : alt ? alt.word : '').toLowerCase()) }
+}
+
+const DANGLING = /\s+(?:a|an|the|of|on|in|to|for|with|and|or)$/
+
 function shortGloss(text) {
   const first = text
     .replace(/\([^)]*\)/g, ' ')
     .split(/[;,:]/)[0]
     .replace(/^\s*to\s+/i, '')
     .trim()
-  return first.split(/\s+/).slice(0, MAX_GLOSS_WORDS).join(' ')
+  const words = first.split(/\s+/)
+  let short = words.slice(0, MAX_GLOSS_WORDS).join(' ')
+  // A cut can leave "coniferous forest on"; the small word at the end goes.
+  while (words.length > MAX_GLOSS_WORDS && DANGLING.test(short)) short = short.replace(DANGLING, '')
+  return short
 }
 
 function readWiktionary(lines) {
@@ -57,9 +85,13 @@ function readWiktionary(lines) {
         for (const target of sense.form_of) formOf.push([word, (target.word || '').toLowerCase()])
         continue
       }
-      const gloss = shortGloss((sense.glosses || [])[0] || '')
+      const full = (sense.glosses || [])[0] || ''
+      const pointer = pointerOf(sense, full)
+      if (pointer && pointer.lemma) formOf.push([word, pointer.lemma])
+      const gloss = pointer ? pointer.meaning : shortGloss(full)
       if (gloss) glosses.push(gloss)
     }
+    if (MEANING_FIXES.has(word)) glosses.splice(0, Infinity, ...MEANING_FIXES.get(word))
     if (!glosses.length) continue
     const known = lemmas.get(word) || { meanings: [], forms: new Set() }
     for (const gloss of glosses) {
@@ -74,6 +106,8 @@ function readWiktionary(lines) {
     lemmas.set(word, known)
   }
   for (const [form, lemma] of formOf) {
+    // nedidelis is "not big", which the lookup reads from ne-, not a form of didelis.
+    if (form === 'ne' + lemma) continue
     const target = lemmas.get(lemma)
     if (target && form !== lemma) target.forms.add(form)
   }

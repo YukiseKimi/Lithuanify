@@ -553,3 +553,82 @@ test('forgetting a known word brings its glosses back', async () => {
   await waitFor(() => page.glosses().some(([word]) => word === 'knygą'))
   await page.settle()
 })
+
+const googleOn = { google: true, googleKey: 'test-key' }
+
+test('with Google Translate on, the English sentence corrects the dictionary first and the model gets only what is left', async () => {
+  const asked = []
+  const page = await loadContent(lt('<p>Baltų gentys siejamas.</p>'), {
+    stored: googleOn,
+    dictionary: { baltų: 'white', gentys: 'tribe' },
+    translate: (blocks) => {
+      asked.push(blocks)
+      return { on: true, results: [{ baltų: { gloss: '', done: false }, gentys: { gloss: 'tribes', done: true }, siejamas: { gloss: 'linked', done: false } }] }
+    },
+    gloss: () => [{ baltų: 'Baltic', siejamas: '' }]
+  })
+  await page.settle()
+  assert.deepEqual(asked, [[{
+    text: 'Baltų gentys siejamas.', words: ['baltų', 'gentys', 'siejamas'],
+    hints: [{ lemma: null, options: ['white'], keep: true }, { lemma: null, options: ['tribe'], keep: true }, null]
+  }]])
+  assert.deepEqual(page.sent.flat().map((b) => b.words), [['baltų', 'siejamas']])
+  assert.deepEqual(page.glosses(), [['Baltų', 'Baltic'], ['gentys', 'tribes'], ['siejamas', 'linked']])
+  page.tapGloss('gentys')
+  assert.equal(page.card().source, "Matched to Google's translation of the sentence")
+})
+
+test('the model replaces the first meaning of a word in a text the dictionary knows nothing of', async () => {
+  const page = await loadContent(lt('<p>Atsikėlė.</p>'), {
+    stored: googleOn, dictionary: {},
+    translate: () => ({ on: true, results: [{ atsikėlė: { gloss: 'got up', done: false } }] }),
+    gloss: () => [{ atsikėlė: 'moved' }]
+  })
+  await page.settle()
+  assert.deepEqual(page.glosses(), [['Atsikėlė', 'moved']])
+})
+
+test('when Google does not answer, the page goes on with the model and leaves sole meanings to the dictionary', async () => {
+  const page = await loadContent(lt('<p>Baltų gentys siejamas.</p>'), {
+    stored: googleOn, dictionary: { baltų: 'white', gentys: 'tribe' }
+  })
+  await page.settle()
+  assert.deepEqual(page.sent.flat().map((b) => b.words), [['siejamas']])
+  assert.deepEqual(page.glosses(), [['Baltų', 'white'], ['gentys', 'tribe'], ['siejamas', 'G:siejamas']])
+})
+
+test('a sentence cut by a link goes to the model whole, for each of its parts', async () => {
+  const page = await loadContent(lt('<p>Labas. Pavadinimas siejamas su <a href="#" style="display: inline">upelio vardu</a>, kuris teka.[7] Viso.</p>'), { dictionary: { su: 'with' } })
+  await page.settle()
+  const texts = page.sent.flat().map((b) => b.text)
+  assert.deepEqual(texts, [
+    'Labas. Pavadinimas siejamas su upelio vardu, kuris teka.',
+    'Pavadinimas siejamas su upelio vardu, kuris teka. Viso.',
+    'Pavadinimas siejamas su upelio vardu, kuris teka.'
+  ])
+  assert.deepEqual(page.glosses().map(([word]) => word), ['Labas', 'Pavadinimas', 'siejamas', 'su', 'upelio', 'vardu', 'kuris', 'teka', 'Viso'])
+})
+
+test('m. after a four-digit number that ends the sentence may be metres, so the model decides', async () => {
+  const page = await loadContent(lt('<p>Kalno aukštis 1500 m. Kitas.</p>'), {
+    dictionary: { m: ['metre', 'ruler'] }, gloss: (blocks) => blocks.map(() => ({ m: 'metre' }))
+  })
+  await page.settle()
+  assert.deepEqual(page.glosses(), [['m', 'metre']])
+})
+
+test('a long text in one element is cut into sentences once, not once for each of its lines', async () => {
+  const line = 'Vakar mes ilgai skaitėme seną knygą prie lango.'
+  const started = performance.now()
+  const page = await loadContent(lt('<div>' + Array(1500).fill(line).join('<br>') + '</div>'), { modelAvailable: false })
+  await waitFor(() => page.glosses().length === 1500, { timeout: 20000, every: 50 })
+  assert.ok(performance.now() - started < 6000, `${Math.round(performance.now() - started)} ms`)
+})
+
+test('m. after a year means year, also when the year is a link, and stays metre elsewhere', async () => {
+  const page = await loadContent(lt('<p>Atkurta <a href="#" style="display: inline">1990</a> m. kovą. VIII tūkst. pr. m. e. Ilgis 5 m. Čia.</p>'), {
+    dictionary: { m: ['metre', 'ruler'] }, gloss: (blocks) => blocks.map(() => ({ m: 'metre' }))
+  })
+  await page.settle()
+  assert.deepEqual(page.glosses(), [['m', 'year'], ['m', 'our'], ['m', 'metre']])
+})

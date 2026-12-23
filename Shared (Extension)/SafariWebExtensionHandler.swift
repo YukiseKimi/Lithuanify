@@ -115,12 +115,15 @@ struct ModelSession: GlossSession {
     let session: LanguageModelSession
 
     func answer(_ job: GlossCore.Job) async -> GlossOutcome {
+        let prompt = GlossCore.prompt(for: job)
+        let options = GenerationOptions(samplingMode: .greedy)
         do {
-            let response = try await session.respond(
-                to: GlossCore.prompt(for: job),
-                generating: GlossAnswer.self,
-                options: GenerationOptions(samplingMode: .greedy)
-            )
+            if job.isTranslated {
+                let response = try await session.respond(to: prompt, generating: MatchAnswer.self, options: options)
+                logger.debug("Model matches: \(String(describing: response.content.words), privacy: .private)")
+                return .answered(job.answers(from: response.content.words))
+            }
+            let response = try await session.respond(to: prompt, generating: GlossAnswer.self, options: options)
             logger.debug("Model answer: \(String(describing: response.content.words), privacy: .private)")
             return .answered(response.content.words)
         } catch LanguageModelSession.GenerationError.rateLimited {

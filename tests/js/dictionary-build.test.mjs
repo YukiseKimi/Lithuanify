@@ -98,3 +98,29 @@ test('a translation adds a lemma only where Lithuanian Wiktionary has none and H
   assert.equal(built.translated, 2)
   assert.equal(built.tsv, 'book\tknyga\t\nlegacy\tpalikimas\t\nheritage|legacy\tpaveldas\t\n')
 })
+
+test('a gloss that only names another word gives no meaning, and its word becomes a form of that word', async () => {
+  const built = await build({
+    wiktionary: [
+      lithuanian('vienas', ['one']), lithuanian('būti', ['to be']),
+      lithuanian('vienam', ['alternative form of vienamè: locative singular masculine of vienas']),
+      lithuanian('būdamas', ['adverbial pusdalyvis participle of būti']),
+      lithuanian('bvp', ['initialism of bendrasis vidaus produktas (gross domestic product)'])
+    ]
+  })
+  assert.deepEqual(built.of('vienas').forms, ['vienam'])
+  assert.deepEqual(built.of('būti').forms, ['būdamas'])
+  assert.deepEqual([built.of('vienam'), built.of('būdamas')], [undefined, undefined])
+  assert.deepEqual(built.of('bvp').meanings, ['gross domestic product'])
+})
+
+test('a cut meaning does not end in a small word, and a whole one keeps it', async () => {
+  const built = await build({ wiktionary: [lithuanian('šilas', ['coniferous forest on sandy soil', 'to take care of'])] })
+  assert.deepEqual(built.of('šilas').meanings, ['coniferous forest', 'take care of'])
+})
+
+test('a negative form is not a form of the plain word, whose meaning is the opposite', async () => {
+  const negative = dumpLine({ word: 'nedidelis', lang_code: 'lt', pos: 'adj', senses: [{ glosses: ['negative form of didelis; not large'], form_of: [{ word: 'didelis' }] }] })
+  const built = await build({ wiktionary: [lithuanian('didelis', ['big']), negative] })
+  assert.deepEqual(built.of('didelis').forms, [])
+})

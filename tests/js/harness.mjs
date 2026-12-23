@@ -142,7 +142,7 @@ function installClock(window) {
 
 const sampleDictionary = { aš: 'I', knygą: 'book', knygoje: 'book' }
 
-export async function loadContent(html, { hideCommon = 0, mode = 'page', modelAvailable = true, modelStatus = null, gloss = glossAll, dictionary = sampleDictionary, lookupFailures = 0, reply = null, offscreen = null, stored: initial = {} } = {}) {
+export async function loadContent(html, { hideCommon = 0, mode = 'page', modelAvailable = true, modelStatus = null, gloss = glossAll, dictionary = sampleDictionary, lookupFailures = 0, reply = null, translate = null, offscreen = null, stored: initial = {} } = {}) {
   const dom = new JSDOM(html, { runScripts: 'dangerously', pretendToBeVisual: true })
   const { window } = dom
   const clock = installClock(window)
@@ -195,6 +195,7 @@ export async function loadContent(html, { hideCommon = 0, mode = 'page', modelAv
               ...(dictionary[w].hintOnly ? { hintOnly: true } : {})
             }]))
         }
+        if (message.command === 'translate') return translate ? translate(plain(message.blocks)) : { on: false }
         if (message.command === 'gloss') {
           glossCalls += 1
           sent.push(plain(message.blocks))
@@ -357,6 +358,7 @@ export function loadBackground({ native = () => ({ available: true, results: [] 
   const dropCache = () => connections.splice(0).forEach((db) => db.close())
   return {
     gloss: (blocks) => send({ command: 'gloss', blocks }),
+    translate: (blocks) => send({ command: 'translate', blocks }),
     lookup: (words) => send({ command: 'lookup', words }),
     advance: (ms) => { now += ms },
     fetches,

@@ -15,6 +15,7 @@ struct WrittenMeaningTests {
         ("daktaras", "Dr. Smith", "Dr. Smith"),
         ("aikštė", "square. St. Mark", "St. Mark"),
         ("ona", "Ona. Anna", "Anna"),
+        ("ir", "None", ""),
     ])
     func aWrittenMeaningKeepsOnlyItsShortEnglishPart(word: String, written: String, expected: String) async {
         let script = Script { _, _ in .answered([WordAnswer(word: 1, option: 0, meaning: written)]) }
@@ -87,25 +88,44 @@ struct PromptTests {
         #expect(asked.flatMap(\.self) == words)
     }
 
-    @Test func aPromptGivesTheEnglishTranslationOfEachBlockOnce() async {
+    @Test func translatedSentencesGetAPromptOfTheirOwnBesideTheirEnglish() async {
         let script = Script()
         _ = await run([
-            GlossBlock(text: "Aš skaitau. Tu rašai.", words: ["skaitau", "rašai"], translation: "I am reading. You are writing."),
+            GlossBlock(text: "Apie 97 m. Tacitas rašė.", words: ["rašė"], translation: "Tacitus wrote around 97 AD."),
+            GlossBlock(text: "Tu rašai.", words: ["rašai"], translation: "You are writing."),
             GlossBlock(text: "Labas.", words: ["labas"]),
         ], script)
         #expect(script.prompts == ["""
-        Text:
-        Aš skaitau. Tu rašai. Labas.
+        Lithuanian:
+        Apie 97 m. Tacitas rašė.
+        Tu rašai.
 
-        English translation (machine, may be loose):
-        I am reading. You are writing.
+        English:
+        Tacitus wrote around 97 AD.
+        You are writing.
 
         Words:
-        1. skaitau
-        2. rašai
-        3. labas
+        rašė
+        rašai
+
+        """, """
+        Text:
+        Labas.
+
+        Words:
+        1. labas
 
         """])
+    }
+
+    @Test func matchesLandOnTheWordTheyName() async {
+        let script = Script()
+        _ = await run([GlossBlock(text: "Siejamas su upe.", words: ["siejamas", "upe"], translation: "Associated with a river.")], script)
+        let answers = script.answers(from: [
+            WordMatch(lithuanian: "Upe", english: "river"), WordMatch(lithuanian: "kita", english: "other"),
+            WordMatch(lithuanian: "siejamas", english: "associated"),
+        ])
+        #expect(answers == [WordAnswer(word: 2, option: 0, meaning: "river"), WordAnswer(word: 1, option: 0, meaning: "associated")])
     }
 
     @Test func aPromptListsTheLemmaAndOptionsOfAWordToPick() async {
